@@ -1,9 +1,10 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7556,12 +7556,220 @@
- 			native_gpu_addon_written++;
- 		}
- 		at += (packed + 7) & ~7ULL;
+@@ -7714,11 +7714,220 @@
+ 	}
+ 	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+ 	native_ls_store_status = removed;
++}
 +	}
 +}
 +/* iOS 16 and later build the system domain's daemons from the signed service
@@ -77,7 +78,7 @@
 +	*data = buffer;
 +	*size = bytes;
 +	return 0;
-+}
+ }
 +static int
 +native_gpu_addon_contains(const uint8_t *haystack, uint64_t bytes, const char *needle, uint64_t length)
 +{
@@ -114,11 +115,8 @@
 +		VATTR_INIT(&va);
 +		VATTR_SET(&va, va_mode, mode);
 +		error = vnode_setattr(vp, &va, ctx);
- 	}
 +	int close_error = vnode_close(vp, FWRITE, ctx);
 +	return error ? error : close_error;
- }
- static void
 +native_gpu_addon_cache(proc_t p, user_addr_t scratch)
 +{
 +	static const char sealed_path[] = "/System/Library/xpc/launchd.plist";
@@ -214,15 +212,17 @@
 +		kfree_data(check, (size_t)check_size);
 +	}
 +}
+ static void
++	uint32_t enabled = 0, install = 1, mounts = 1, cache = 0;
 +static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  {
 -	uint32_t enabled = 0, install = 1, mounts = 1;
 +	uint32_t enabled = 0, install = 1, mounts = 1, cache = 0;
- 	if (!PE_parse_boot_argn("sheng-gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
+ 	if ((!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) &&
+ 	    (!PE_parse_boot_argn("sheng-gpu-addon", &enabled, sizeof(enabled)) || enabled != 1)) {
  		return;
- 	}
-@@ -7570,6 +7778,7 @@
+@@ -7728,6 +7937,7 @@
  	 * the owner files live in the mobile-writable part of the Data volume. */
  	PE_parse_boot_argn("sgai", &install, sizeof(install));
  	PE_parse_boot_argn("sgam", &mounts, sizeof(mounts));
@@ -230,7 +230,7 @@
  	if (install) {
  		native_gpu_addon_install(p, scratch);
  	}
-@@ -7602,6 +7811,11 @@
+@@ -7760,6 +7970,11 @@
  	    "/System/Library/LaunchDaemons/org.cheeseburger.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
  	native_gpu_addon_stat("/System/Library/LaunchDaemons/org.cheeseburger.adrenoprobed.plist", native_gpu_addon_mount_stat);
  	native_gpu_addon_stat("/System/Library/LaunchDaemons/com.apple.backboardd.plist", native_gpu_addon_orig_stat);

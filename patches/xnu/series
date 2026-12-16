@@ -6,3 +6,7 @@
 0006-cheeseburger-complete-diagnostics.patch
 0007-cheeseburger-eight-core-topology.patch
 0008-cheeseburger-framebuffer-normal-nc.patch
+0008-cheeseburger-fb-console-switch.patch
+0009-cheeseburger-addon-install-mount-switches.patch
+0010-cheeseburger-launchd-cache-overlay.patch
+0011-cheeseburger-addon-after-data-mount.patch
