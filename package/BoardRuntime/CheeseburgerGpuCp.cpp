@@ -12,12 +12,12 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "CheeseburgerAtosGate.h"
-#if __has_include("CheeseburgerGpuFirmware.h")
-#include "CheeseburgerGpuFirmware.h"
 #include "CheeseburgerGpuStart.h"
 #include "CheeseburgerGpuEngine540.h"
 #include "CheeseburgerGpuQuiesce.h"
 #include "CheeseburgerGpuWait.h"
+#if __has_include("CheeseburgerGpuFirmware.h")
+#include "CheeseburgerGpuFirmware.h"
 #define CB_GPU_FW 1
 #else
 static const unsigned char gpu_firmware_blob[1]={0};
