@@ -1,11 +1,9 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7714,11 +7714,223 @@
+@@ -7714,11 +7714,219 @@
  	}
  	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
  	native_ls_store_status = removed;
-+}
-+	}
 +}
 +/* iOS 16 and later build the system domain's daemons from the signed service
 + * cache /System/Library/xpc/launchd.plist (launchd_cache_loader verifies it and
@@ -225,7 +223,7 @@
  	if ((!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) &&
  	    (!PE_parse_boot_argn("sheng-gpu-addon", &enabled, sizeof(enabled)) || enabled != 1)) {
  		return;
-@@ -7728,6 +7940,7 @@
+@@ -7728,6 +7936,7 @@
  	 * the owner files live in the mobile-writable part of the Data volume. */
  	PE_parse_boot_argn("sgai", &install, sizeof(install));
  	PE_parse_boot_argn("sgam", &mounts, sizeof(mounts));
@@ -233,7 +231,7 @@
  	if (install) {
  		native_gpu_addon_install(p, scratch);
  	}
-@@ -7760,6 +7973,11 @@
+@@ -7760,6 +7969,11 @@
  	    "/System/Library/LaunchDaemons/org.cheeseburger.adrenoprobed.plist", &native_gpu_addon2_stage, &native_gpu_addon2_status);
  	native_gpu_addon_stat("/System/Library/LaunchDaemons/org.cheeseburger.adrenoprobed.plist", native_gpu_addon_mount_stat);
  	native_gpu_addon_stat("/System/Library/LaunchDaemons/com.apple.backboardd.plist", native_gpu_addon_orig_stat);
