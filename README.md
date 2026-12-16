@@ -1,6 +1,6 @@
 # UniXNU-cheeseburger
 
-UniXNU device port for the OnePlus 5 (`cheeseburger`, Snapdragon 835 / MSM8998). The current target is iPadOS 17.7.11 (21H461); the iOS 16.7.16 work is retained separately.
+UniXNU device port for the OnePlus 5 (`cheeseburger`, Snapdragon 835 / MSM8998). The current target is iPadOS 17.7.11 (21H461). Earlier iOS 16 work remains in Git history; its local candidates were removed under previous authorization.
 
 The device has reached the iPadOS desktop with touch. A540 GPU command submission and controlled Metal/AIR rendering have been exercised on hardware. **System GPU composition is not yet working**; the known usable desktop uses CPU presentation.
 
@@ -23,7 +23,9 @@ Detailed subsystem scope and next steps are in [porting.toml](porting.toml); cur
 
 ## Build and boot
 
-The format-2 board profile remains guarded by `example = true`; a clean one-command build is not yet qualified. Build XNU on local disk and synchronize artifacts to the NAS as described in [AGENTS.md](AGENTS.md), [P21 build guide](docs/P21_BUILD_GUIDE.md) and [build and boot guide](docs/P21_BUILD_AND_BOOT_GUIDE.md). Use the candidate-specific kernel, ADT, payload and UEFI together.
+The format-2 board profile remains guarded by `example = true`; a clean one-command build is not yet qualified. Follow the [current source/build guide](docs/P21_BUILD_AND_BOOT_GUIDE.md), [input inventory](docs/BUILD_INPUTS.md) and [reorganization plan](docs/PROJECT_REORGANIZATION_PLAN.md). The earlier [P21 build guide](docs/P21_BUILD_GUIDE.md) is historical. Build XNU on local disk only, and use the same round's kernel, ADT, payload and UEFI.
+
+The current reorganization is static-only: no build, packaging, VM or device operation. New parameterized recipes are not build-verified. Evidence availability is tracked separately in [EVIDENCE_INDEX.md](docs/EVIDENCE_INDEX.md).
 
 Development uses a temporary `fastboot boot`; a separately prepared compatible OS/SystemOS installation is required. Apple firmware, system images, signing material, device logs and generated images are not distributed here.
 
