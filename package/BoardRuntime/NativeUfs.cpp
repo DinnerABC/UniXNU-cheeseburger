@@ -300,7 +300,7 @@ unsigned NativeUfs::logGptCheck(){
  if(readRaw4k(0,2,1,entries)!=kIOReturnSuccess)return 3;
  SHA256_CTX sha;SHA256_Init(&sha);SHA256_Update(&sha,entries,4096);SHA256_Final(digest,&sha);
  if(memcmp(digest,cb_log_gpt_hash,32)||rootCrc32(entries,4096)!=CB_LOG_GPT_ENTRIES_CRC)return 4;
- const UInt8 *u=entries+13*128;if(le64(u+32)!=CB_LOG_USER_FIRST||le64(u+40)!=CB_LOG_USER_LAST)return 5;
+ const UInt8 *u=entries+CB_LOG_USER_INDEX*128;if(le64(u+32)!=CB_LOG_USER_FIRST||le64(u+40)!=CB_LOG_USER_LAST)return 5;
  return 0;
  };unsigned result=check();IOFree(storage,8192);return result;
 }
