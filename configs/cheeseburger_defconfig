@@ -22,3 +22,4 @@ CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missi
 # CONFIG_XNU_NATIVE_PAN is not set
 # Never access the BCM build template panic address on MSM8998.
 CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="18AB5557-DC2D-469B-8758-855E60F5B0DF"

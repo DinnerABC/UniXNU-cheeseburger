@@ -9,7 +9,6 @@ soc_source = "msm8998"
 os_profile = "ipados-17.7.11-21H461"
 description = "OnePlus 5; official workflow migration with preserved P21 runtime evidence"
 kit = "cheeseburger"
-example = true
 
 [components]
 include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "VerifiedRoot", "RamBlock"]
