@@ -17,6 +17,7 @@ IOService *sheng_original_pmgr_nub_create(IORegistryEntry *, ApplePMGR *);
 uint32_t sheng_original_pmgr_nub_read(IOService *);
 void sheng_original_pmgr_nub_write(IOService *, uint64_t);
 volatile uint64_t p11_pmgr_reads=0, p11_pmgr_writes=0;
+void (*arm64_platform_sleep_hook)(boolean_t) = nullptr;
 }
 static bool ready=false, classReady=false;
 __attribute__((noreturn)) static void unavailable(unsigned slot) {
