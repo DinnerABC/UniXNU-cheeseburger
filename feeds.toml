@@ -1,3 +1,8 @@
 # Published source pins come from the fixed official component catalog.
-# MSM8998 support is local/unpublished and is recorded as a local override;
-# never invent a remote commit to make a status report appear pinned.
+# MSM8998 support is maintained in the sibling UniXNU-msm8998-common repository
+# as a local override until published; never invent a remote commit.
+
+[[source]]
+name = "msm8998"
+kind = "soc"
+local = "../UniXNU-msm8998-common"
