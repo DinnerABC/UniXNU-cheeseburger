@@ -5,4 +5,4 @@
 name = "msm8998"
 kind = "soc"
 git = "https://github.com/DinnerABC/UniXNU-msm8998-common.git"
-commit = "7bbdb23820a847f9715c242294dfc21c1fc69f1c"
+commit = "0acbbe71f4dc5ad038e4761546a04d31ed642f85"

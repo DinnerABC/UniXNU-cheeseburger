@@ -1,37 +1,66 @@
 # UniXNU-cheeseburger
 
-UniXNU device port for the OnePlus 5 (`cheeseburger`, Snapdragon 835 / MSM8998). The current target is iPadOS 17.7.11 (21H461). Earlier iOS 16 work remains in Git history; its local candidates were removed under previous authorization.
+UniXNU format-2 device repository for the **OnePlus 5 (`cheeseburger`, Qualcomm Snapdragon 835 / MSM8998, Adreno 540)**.
 
-The device has reached the iPadOS desktop with touch. A540 GPU command submission and controlled Metal/AIR rendering have been exercised on hardware. **System GPU composition is not yet working**; the known usable desktop uses CPU presentation.
+Supports both **iOS 16.7.16 (`20H392`)** and **iPadOS 17.7.11 (`21H461`)** on `arm64`, built on top of the shared SoC repository [`DinnerABC/UniXNU-msm8998-common`](https://github.com/DinnerABC/UniXNU-msm8998-common).
 
-## Device support
+## Current status
+
+- **iOS 16.7.16 (`20H392`)**: Cold-boots via UEFI + `DarwinBoot.efi` from ESP (`sde21`) and persistent APFS root/Data on UFS (`sda18`) to the Home Screen with **8-core Kryo 280 SMP**, **4 GiB window (`~2979 MiB` VM managed)**, **Synaptics S3320 touch**, **clean framebuffer handoff**, and **working Adreno 540 GPU / `NativeAdrenoMetal.bundle` (`NGPUADD2`)**.
+- **iPadOS 17.7.11 (`21H461`)**: Reaches desktop with touch, 8-core SMP, UFS APFS persistence, and controlled A540 GPU/AIR submission; system UI presentation uses CPU fallback while A540 `NativeMetal` integration continues.
+
+## Hardware support
 
 | Feature | State | Notes |
 | --- | --- | --- |
-| Boot and storage | Working | UEFI, UFS and APFS root boot; persistent Data uses a bounded overlay. |
-| CPU and memory | Working | Eight CPUs and 2 GiB managed memory observed; frequency and thermal policy are not tuned. |
-| Display | Partial | 1080×1920 panel; CPU presentation reaches the desktop. First-frame reliability and GPU presentation need work. |
-| Touch | Working | Synaptics S3320 over QUP I2C; tapping, swiping and orientation confirmed by the device owner. |
-| Buttons | Partial | Power and volume input with a Home chord; full interaction is not qualified. |
-| Adreno 540 / Metal | Partial | User submissions, fences, 2D operations and controlled AIR-derived rendering have device results. System Metal publication triggers backboardd aborts; GPU UI composition and general Metal compatibility remain unfinished. |
-| KeyStore | Partial | Development compatibility only; no SEP-backed security claim. |
-| Logging and recovery | Partial | Persistent logs can be retrieved from Recovery; automatic return has worked with a pre-set recovery marker, not for every failure path. |
-| Wi-Fi, Bluetooth, cellular, audio, camera, sensors | Not working / unverified | No complete device support claim. |
-| Power management and XNU USB | Unverified | Deep suspend, charging policy and XNU USB are not qualified. |
+| Boot & storage | Working | Cold-boot UEFI (`edk2-msm8998`) → `DarwinBoot.efi` → XNU; native UFS (`sda18`) APFS root + persistent Data volume. |
+| CPU & memory | Working | All 8 Kryo 280 cores (`cpus=8 smp=1`), `CheeseburgerCpuFreq`, 4 GiB memory window with `darwinboot-memory-excluded` (`~2979 MiB` VM managed). |
+| Display | Working | 1080×1920 panel (`16:9` `2208` scaled layout on iOS 16); clean black clear + checkpoint squares + desktop presentation. |
+| Touch & buttons | Working / Partial | Synaptics S3320 over QUP I2C (tap/swipe/orientation verified); power & volume buttons with Home chord. |
+| Adreno 540 / Metal | Working (iOS 16) / Partial (iPadOS 17) | Kernel A540 SMMU/CP/service (`CheeseburgerGpu*`) + `NGPUADD2` addon (`adrenoprobed`, `NativeAdrenoMetal.bundle`, `QcomGPUCompiler.dylib`) verified booting and running on iOS 16.7.16; iPadOS 17.7.11 system Metal composition remains in progress. |
+| KeyStore | Partial | Development compatibility (`AppleKeyStoreState`); no SEP-backed security claim. |
+| Persistent logging | Working | `SHLOG001` 32 MiB ring buffer on `sda18 + 10 GiB`, readable from Recovery via `scripts/logging/read-cheeseburger-log.py`. |
+| Wi-Fi, Bluetooth, cellular, audio, camera, sensors | Not working / unverified | No support claimed yet. |
+| Deep suspend & XNU USB | Unverified | Deep sleep, charging policy, and XNU USB are not qualified. |
 
-Detailed subsystem scope and next steps are in [porting.toml](porting.toml); current candidate and evidence are in [HANDOFF.md](HANDOFF.md).
+Structured subsystem ownership and verification records live in [porting.toml](porting.toml); round-by-round hardware logs and SHA-256 receipts are tracked in [docs/history/HANDOFF_20261217.md](docs/history/HANDOFF_20261217.md).
 
-## Build and boot
+## Repository layout
 
-The format-2 board profile remains guarded by `example = true`; a clean one-command build is not yet qualified. Follow the [current source/build guide](docs/P21_BUILD_AND_BOOT_GUIDE.md), [input inventory](docs/BUILD_INPUTS.md) and [reorganization plan](docs/PROJECT_REORGANIZATION_PLAN.md). The earlier [P21 build guide](docs/P21_BUILD_GUIDE.md) is historical. Build XNU on local disk only, and use the same round's kernel, ADT, payload and UEFI.
+- `board.toml`, `feeds.toml`, `unixnu.lock`: Format-2 board configuration and pinned SoC/component revisions (`DinnerABC/UniXNU-msm8998-common`).
+- `configs/cheeseburger_defconfig`, `dts/cheeseburger.dts`: Board kernel defconfig and DTS (includes `soc:dts/msm8998.dtsi`).
+- `patches/xnu/`: Ordered board XNU patch series (`0001`–`0013`).
+- `package/BoardRuntime/`: Board runtime drivers, UFS/display/PMGR/HID/GPU integration, and OS-specific bindings (`bindings-ios-16.7.16-20H392/`).
+- `porting.toml`, `.github/workflows/porting-record.yml`: Official UniXNU porting record and CI check.
+- `local.toml.example`, `proprietary-files.txt`: Local override template and required external firmware/IPSW input manifest.
+- `legacy/`: Archived historical `p1`–`p20` stage scripts, patches, and drivers (frozen; new work follows the format-2 layout).
 
-The current reorganization is static-only: no build, packaging, VM or device operation. New parameterized recipes are not build-verified. Evidence availability is tracked separately in [EVIDENCE_INDEX.md](docs/EVIDENCE_INDEX.md).
+## Prerequisites & build commands
 
-Development uses a temporary `fastboot boot`; a separately prepared compatible OS/SystemOS installation is required. Apple firmware, system images, signing material, device logs and generated images are not distributed here.
+1. Clone the UniXNU core branch with cheeseburger iOS 16 / MSM8998 submodule forks (`ArmCpu`, `DarwinBoot`, `XnuPrelink`):
+   ```sh
+   git clone --recursive -b feat/cheeseburger-ios16-a540 https://github.com/DinnerABC/UniXNU.git
+   git clone https://github.com/DinnerABC/UniXNU-cheeseburger.git
+   ```
+2. Copy `UniXNU/unixnu.example.toml` to `UniXNU/unixnu.local.toml` and fill in your local donor IPSW and toolchain paths per the [configuration reference](https://unixnu.com/reference/configuration#local-build-inputs). For local SoC/driver overrides, copy `local.toml.example` to `local.toml` (ignored by Git).
+3. Resolve, verify, and build from the `UniXNU` checkout (requires Python 3.11+):
+   ```sh
+   DEVICE_DIR=../UniXNU-cheeseburger
+   ./unixnu defconfig cheeseburger_defconfig -D "$DEVICE_DIR"
+   ./unixnu fetch -D "$DEVICE_DIR"
+   ./unixnu status -D "$DEVICE_DIR"
+   ./unixnu tree -D "$DEVICE_DIR"
+   python3 scripts/porting-record.py check --device "$DEVICE_DIR"
+   ```
+   Pass `--os ios-16.7.16-20H392` to target iOS 16.7.16 (`20H392`) instead of the default `ipados-17.7.11-21H461`.
+
+Apple firmware, IPSWs, signing material, extracted vendor blobs, device logs, and generated disk images are not distributed in this repository.
 
 ## References
 
-- [UniXNU](https://github.com/UniXNU/UniXNU) and its [device porting records](https://unixnu.com/porting/records)
-- [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng): framework and system integration
-- [ios_sagit](https://github.com/MC-XiaoXiao/ios_sagit): MSM8998 / A540 reference
-- [edk2-msm8998](https://github.com/edk2-porting/edk2-msm8998): UEFI base
+- [UniXNU Documentation](https://unixnu.com/) — [Device repository](https://unixnu.com/porting/device-repository), [Porting records](https://unixnu.com/porting/records), [Building](https://unixnu.com/building), [Component catalog](https://unixnu.com/reference/components)
+- [`DinnerABC/UniXNU-msm8998-common`](https://github.com/DinnerABC/UniXNU-msm8998-common): Shared MSM8998 SoC layer and Adreno 540 kernel driver
+- [`DinnerABC/UniXNU`](https://github.com/DinnerABC/UniXNU) (`feat/cheeseburger-ios16-a540`): Core build system, iOS 16.7.16 OS profile, and submodule forks
+- [`UniXNU/UniXNU-sheng`](https://github.com/UniXNU/UniXNU-sheng): Reference format-2 device port
+- [`MC-XiaoXiao/ios_sagit`](https://github.com/MC-XiaoXiao/ios_sagit): MSM8998 / Adreno 540 reference
+- [`edk2-porting/edk2-msm8998`](https://github.com/edk2-porting/edk2-msm8998): MSM8998 UEFI base
