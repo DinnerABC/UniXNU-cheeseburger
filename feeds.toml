@@ -1,8 +1,8 @@
 # Published source pins come from the fixed official component catalog.
-# MSM8998 support is maintained in the sibling UniXNU-msm8998-common repository
-# as a local override until published; never invent a remote commit.
+# MSM8998 SoC support is maintained in DinnerABC/UniXNU-msm8998-common.
 
 [[source]]
 name = "msm8998"
 kind = "soc"
-local = "../UniXNU-msm8998-common"
+git = "https://github.com/DinnerABC/UniXNU-msm8998-common.git"
+commit = "7bbdb23820a847f9715c242294dfc21c1fc69f1c"

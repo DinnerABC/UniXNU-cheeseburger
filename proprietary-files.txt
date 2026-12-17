@@ -1,0 +1,5 @@
+# Required firmware inputs: relative path | source | SHA-256 | consumer
+# OnePlus 5 (cheeseburger, MSM8998 / Adreno 540) proprietary firmware blobs
+# extracted from stock OnePlus 5 firmware / Linux linux-firmware:
+# - a540_pm4.fw / a540_pfp.fw / a540_zap.mdt + a540_zap.b00..b02 -> Adreno 540 GPU bring-up
+# - Donor Apple IPSW (iPadOS 17.7.11 21H461 or iOS 16.7.16 20H392) -> see board.toml [ipsw]

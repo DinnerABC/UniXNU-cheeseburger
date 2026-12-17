@@ -347,3 +347,12 @@ Images, private logs and signing material stay out of Git.
 ## 恢复封存的本地构建树
 
 2026-11-13 清理后，本机 `/Users/dinnerabc/unixnu-p21/` 默认不存在。按 `docs/P21_BUILD_AND_BOOT_GUIDE.md` 的“长期封存后的恢复”节，从 NAS 上已校验的归档还原；先确保目标目录不会覆盖现有工作，再执行本机增量同步和编译。已清理的 Apple DMG/range-cache 可按该节固定版本与哈希重新获取；p2 虚拟机及 overlay 是固件构建输入，需保留。
+
+## iOS 16.7.16 (20H392) 独立 ESP 打包与验证规则（2026-12-17）
+
+- `ios-16.7.16-20H392` 的所有内核/设备树修复必须与 `ipados-17.7.11-21H461` 隔离，不得影响 iPadOS 17 基线。
+- 每次重打 `out/cold-boot/unixnu-esp-ios16.img`（300 MiB、76,800 扇区 4K FAT32、卷标 `UNIXNU`）必须包含完整 7 文件布局，并对 FAT32 镜像内部回读做逐文件 SHA-256 校验后再刷入 `sde21`：
+  1. `EFI/BOOT/BOOTAA64.EFI`（无锁 `UniXNU.efi`，取自 `out/cold-boot/stage-unified/EFI/BOOT/BOOTAA64.EFI`）
+  2. `EFI/UniXNU/Drivers/DarwinBoot.efi`（热替换无锁 `DarwinBoot`，取自 `out/cold-boot/stage-unified/EFI/UniXNU/Drivers/DarwinBoot.efi`）
+  3. `EFI/UniXNU/unixnu.toml`（从最新 `payload.img` 提取后必须追加 `[[driver]] path = "Drivers/DarwinBoot.efi"`）
+  4. `EFI/UniXNU/Payloads/{kernel.macho, kernel.macho.adt, kernel.macho.trustcache, scratch-data.img}`（四件套全部从最新 `payload.img` 干净提取，严禁残留旧文件或通配符重命名）。
