@@ -26,6 +26,9 @@ unsigned p20_scanout_owned(void) {
 // Keep the rendering algorithm and validation unchanged.
 int boot_progress_prepare_scanout(void) {
  boolean_t irq=ml_set_interrupts_enabled(FALSE);
+ if(__atomic_load_n(&p20_scanout_state,__ATOMIC_ACQUIRE)==1 && p21_copy_owner==current_thread()) {
+  ml_set_interrupts_enabled(irq);return 1;
+ }
  unsigned expected=0;
  if(!__atomic_compare_exchange_n(&p20_scanout_state,&expected,1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {ml_set_interrupts_enabled(irq);return 0;}
  p21_copy_owner=current_thread();

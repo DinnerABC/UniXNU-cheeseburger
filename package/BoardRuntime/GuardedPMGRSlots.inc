@@ -133,6 +133,19 @@
  void opaque309() override { unavailable(309); }
  void opaque310() override { unavailable(310); }
  void opaque311() override { unavailable(311); }
+#ifdef UNIXNU_OS_IOS16
+ void opaque314() override { unavailable(314); }
+ void opaque315() override { unavailable(315); }
+ void opaque316() override { unavailable(316); }
+ void opaque317() override { unavailable(317); }
+ void opaque318() override { unavailable(318); }
+ void opaque319() override { unavailable(319); }
+ void opaque320() override { unavailable(320); }
+ void opaque321() override { unavailable(321); }
+ void opaque322() override { unavailable(322); }
+ void opaque323() override { unavailable(323); }
+ void opaque324() override { unavailable(324); }
+#else
  void opaque312() override { unavailable(312); }
  void opaque313() override { unavailable(313); }
  void opaque314() override { unavailable(314); }
@@ -159,3 +172,4 @@
  void opaque337() override { unavailable(337); }
  void opaque338() override { unavailable(338); }
  void opaque339() override { unavailable(339); }
+#endif

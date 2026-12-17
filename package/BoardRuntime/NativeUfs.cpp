@@ -6,6 +6,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
+#include <IOKit/storage/IOStorageDeviceCharacteristics.h>
+#include <IOKit/storage/IOStorageProtocolCharacteristics.h>
+#include <machine/machine_routines.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/libkern.h>
 #include <libkern/c++/OSSymbol.h>
@@ -68,21 +71,39 @@ class NativeUfs : public IOService {
  bool logOpened=false,logFault=false,logCommandActive=false;
  bool storeOpened=false,storeFault=false,storeCommandActive=false;
  UInt64 storeFirst=0; UInt64 storeBlocks=0;
- bool poisoned=false,installed=false; unsigned readProofs=0;
+ bool poisoned=false,installed=false,dma64=false; unsigned readProofs=0;
  UInt32 oldLo=0,oldHi=0,oldRun=0,oldIE=0;
+ struct UfsPrd { UInt64 addr; UInt32 bytes; };
+ static constexpr unsigned kMaxPrds = 64;
  UInt32 rd(unsigned o) {UInt32 v=*reinterpret_cast<volatile UInt32*>(hc+o);asm volatile("dmb oshld":::"memory");return v;}
  void wr(unsigned o,UInt32 v) {asm volatile("dsb sy":::"memory");*reinterpret_cast<volatile UInt32*>(hc+o)=v;asm volatile("dsb sy":::"memory");}
- static void clean(void *p,unsigned n,bool invalidate=false) {
+ static void clean(const void *p,unsigned n,bool invalidate=false) {
   asm volatile("dsb sy":::"memory");
-  for(uintptr_t a=(uintptr_t)p;a<(uintptr_t)p+n;a+=64)
+  for(uintptr_t a=(uintptr_t)p & ~uintptr_t(63);a<(uintptr_t)p+n;a+=64)
    if(invalidate)asm volatile("dc ivac,%0"::"r"(a):"memory");else asm volatile("dc civac,%0"::"r"(a):"memory");
   asm volatile("dsb sy":::"memory");
+ }
+ unsigned buildPrds(const void *buf,unsigned bytes,UfsPrd *prd) const {
+  if(!buf||((uintptr_t)buf&4095)||!bytes||(bytes&4095)||bytes>kDataMax)return 0;
+  const UInt64 limit=dma64?~UInt64(0):0x100000000ULL;
+  unsigned count=0;
+  for(unsigned at=0;at<bytes;at+=4096){
+   const UInt64 pa=ml_vtophys((vm_offset_t)((const UInt8*)buf+at));
+   if(!pa||(pa&4095)||pa>=limit||limit-pa<4096)return 0;
+   if(count&&prd[count-1].addr+prd[count-1].bytes==pa&&prd[count-1].bytes+4096<=kDataMax){
+    prd[count-1].bytes+=4096;
+   } else {
+    if(count==kMaxPrds)return 0;
+    prd[count].addr=pa;prd[count].bytes=4096;++count;
+   }
+  }
+  return count;
  }
  bool wait(unsigned o,UInt32 mask,UInt32 expected,unsigned us) {
   for(unsigned i=0;i<us/10;i++){if((rd(o)&mask)==expected)return true;IODelay(10);}return false;
  }
  bool command(UInt8 lun,const UInt8 cdb[16],unsigned bytes,void *dst,unsigned *received=nullptr);
- bool nop(); bool submit(unsigned direction,unsigned bytes);
+ bool nop(); bool submit(unsigned direction,unsigned bytes,const UfsPrd *prd=nullptr,unsigned prds=0,const void *directBuf=nullptr);
 public:
  unsigned logGptCheck();
  bool logOpen(const char **);
@@ -114,8 +135,13 @@ struct P8Port {
  bool expired(){return ticks>=100000;}
  void delay(){IODelay(2);ticks++;} // fixed 200 ms upper bound; no scheduler dependence
 };
-bool NativeUfs::submit(unsigned direction,unsigned bytes) {
+extern "C" {
+volatile uint64_t native_ufs_direct_reads = 0;
+volatile uint64_t native_ufs_staged_reads = 0;
+}
+bool NativeUfs::submit(unsigned direction,unsigned bytes,const UfsPrd *prd,unsigned prds,const void *directBuf) {
  if(poisoned||rd(0x58)||rd(0x20)&kUfsFatalStatus)return false;
+ if(prds>kMaxPrds||(prds&&(!prd||!directBuf)))return false;
  UInt8 *q=mem+kUcdOffset;
  if(q[0]==1) {
   bool read=p8ReadCommand(q[16],direction,bytes);
@@ -128,15 +154,28 @@ bool NativeUfs::submit(unsigned direction,unsigned bytes) {
   if(!read&&!logWrite&&!logSync&&!storeWrite&&!storeSync)return false;
  }
  else if(q[0]!=0||bytes||direction)return false; // only NOP OUT otherwise
+ const unsigned entries=bytes?(prds?prds:1U):0U;
  UInt32 *d=(UInt32*)mem;bzero(d,32);d[0]=0x10000000U|(direction<<25);d[2]=15;
  d[4]=(UInt32)(phys+kUcdOffset);d[5]=(phys+kUcdOffset)>>32;
- d[6]=(512U>>2)|((kRspOffset>>2)<<16);d[7]=(bytes?1:0)|((kPrdtOffset>>2)<<16);
- if(bytes){UInt32 *p=(UInt32*)(q+kPrdtOffset);p[0]=(UInt32)(phys+kDataOffset);p[1]=(phys+kDataOffset)>>32;p[2]=0;p[3]=bytes-1;}
- clean(mem,kDmaBytes);wr(0x20,1);wr(0x58,1);
+ d[6]=(512U>>2)|((kRspOffset>>2)<<16);d[7]=entries|((kPrdtOffset>>2)<<16);
+ if(bytes){
+  UInt32 *p=(UInt32*)(q+kPrdtOffset);
+  if(prds){
+   for(unsigned i=0;i<prds;++i){
+    p[4*i]=(UInt32)prd[i].addr;p[4*i+1]=prd[i].addr>>32;p[4*i+2]=0;p[4*i+3]=prd[i].bytes-1;
+   }
+  } else {
+   p[0]=(UInt32)(phys+kDataOffset);p[1]=(phys+kDataOffset)>>32;p[2]=0;p[3]=bytes-1;
+  }
+ }
+ clean(mem,prds?kDataOffset:kDmaBytes);
+ if(prds&&bytes)clean(directBuf,bytes);
+ wr(0x20,1);wr(0x58,1);
  P8Port port{hc,mem};UfsTransferPoll state;
  auto end=pollUfsTransfer(port,state);
  if(end!=UfsTransferEnd::Completed){poisoned=true;IOLog("P8 UFS quarantined: completion=%u IS=%x DB=%x\n",unsigned(end),state.interruptSeen,state.doorbellSeen);return false;}
- clean(mem,kDmaBytes,true);
+ clean(mem,prds?kDataOffset:kDmaBytes,true);
+ if(prds&&bytes&&direction==2)clean(directBuf,bytes,true);
  if(state.ocs){IOLog("P11 UFS OCS error=%x op=%x IS=%x DB=%x\n",state.ocs,q[16],state.interruptSeen,state.doorbellSeen);return false;}
  return true;
 }
@@ -149,9 +188,12 @@ bool NativeUfs::command(UInt8 lun,const UInt8 cdb[16],unsigned bytes,void *dst,u
  if(received)*received=0;
  if(!p8ReadCommand(cdb[0],bytes?2:0,bytes)||poisoned||rd(0x58))return false;
  if(cdb[0]==0x9e&&cdb[1]!=0x10)return false;
- bzero(mem+kUcdOffset,kDmaBytes-kUcdOffset);UInt8 *q=mem+kUcdOffset;
+ UfsPrd prd[kMaxPrds];
+ const unsigned prds=(bytes&&dst)?buildPrds(dst,bytes,prd):0;
+ bzero(mem+kUcdOffset,(prds?kDataOffset:kDmaBytes)-kUcdOffset);UInt8 *q=mem+kUcdOffset;
  q[0]=1;q[1]=bytes?0x40:0;q[2]=lun;q[3]=1;put32(q+12,bytes);memcpy(q+16,cdb,16);
- if(!submit(bytes?2:0,bytes))return false;
+ if(bytes)__atomic_fetch_add(prds?&native_ufs_direct_reads:&native_ufs_staged_reads,1,__ATOMIC_RELAXED);
+ if(!submit(bytes?2:0,bytes,prds?prd:nullptr,prds,prds?dst:nullptr))return false;
  UInt8 *r=q+kRspOffset;
  P11UfsResponse response;
  bool valid=p11UfsResponse(r,512,lun,cdb[0],bytes,response);
@@ -169,7 +211,7 @@ bool NativeUfs::command(UInt8 lun,const UInt8 cdb[16],unsigned bytes,void *dst,u
  }
  if(!valid)return false;
  if(received)*received=response.transferred;
- if(response.transferred&&dst)memcpy(dst,mem+kDataOffset,response.transferred);
+ if(response.transferred&&dst&&!prds)memcpy(dst,mem+kDataOffset,response.transferred);
  return true;
 }
 bool NativeUfs::start(IOService *provider){
@@ -196,9 +238,10 @@ bool NativeUfs::start(IOService *provider){
  hcMap=desc->map();desc->release();if(!hcMap)return false;hc=hcMap->getVirtualAddress();
  IOLog("P8 UFS warm state CAP=%x VER=%x HCE=%x HCS=%x\n",rd(0),rd(8),rd(0x34),rd(0x30));
  if(!(rd(0x34)&1)||(rd(0x30)&3)!=3||(rd(0x20)&kUfsFatalStatus)||rd(0x58)||rd(0x78)){IOLog("P8 UFS requires idle, live firmware link; no reset attempted\n");return false;}
+ dma64=(rd(0)&(1U<<24))!=0;
  dma=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut|kIOMemoryPhysicallyContiguous|kIOMemoryMapperNone,kDmaBytes,4096);
  lock=IOLockAlloc();if(!dma||!lock)return false;mem=(UInt8*)dma->getBytesNoCopy();IOByteCount contiguous=0;phys=dma->getPhysicalSegment(0,&contiguous,kIOMemoryMapperNone);
- if(!phys||(phys&4095)||contiguous<kDmaBytes||(!(rd(0)&(1<<24))&&phys+kDmaBytes>0x100000000ULL))return false;
+ if(!phys||(phys&4095)||contiguous<kDmaBytes||(!dma64&&phys+kDmaBytes>0x100000000ULL))return false;
  bzero(mem,kDmaBytes);clean(mem,kDmaBytes);
  oldRun=rd(0x60);oldLo=rd(0x50);oldHi=rd(0x54);oldIE=rd(0x24);
  wr(0x60,0);if(!wait(0x60,1,0,10000)||rd(0x58))return false;
@@ -661,6 +704,26 @@ bool NativeUfsBlock::start (IOService *provider)
   if (!bounce || !windowLock || !IOBlockStorageDevice::start (provider)) {
     return false;
   }
+  // Official ShengUfs properties: mark internal + solid-state so Disk Arbitration
+  // never defers mounts and XNU enables SSD read-ahead / MNTK_SSD.
+  OSDictionary *protocol = OSDictionary::withCapacity (2);
+  OSString *location = OSString::withCString (kIOPropertyInternalKey);
+  OSString *interconnect = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
+  const bool identified = protocol && location && interconnect &&
+      protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, location) &&
+      protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
+      setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
+  OSSafeReleaseNULL (interconnect);
+  OSSafeReleaseNULL (location);
+  OSSafeReleaseNULL (protocol);
+  if (!identified) return false;
+  OSDictionary *characteristics = OSDictionary::withCapacity (1);
+  OSString *medium = OSString::withCString (kIOPropertyMediumTypeSolidStateKey);
+  if (characteristics && medium && characteristics->setObject (kIOPropertyMediumTypeKey, medium)) {
+    setProperty (kIOPropertyDeviceCharacteristicsKey, characteristics);
+  }
+  OSSafeReleaseNULL (medium);
+  OSSafeReleaseNULL (characteristics);
   online = true;
   registerService ();
   return true;

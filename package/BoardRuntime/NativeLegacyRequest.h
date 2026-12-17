@@ -196,17 +196,31 @@ static inline int p21_scale_pixels(volatile void *dst,uint64_t dstBytes,uint64_t
        !native_legacy_surface_bounds(sw,sh,srcStride,srcBytes,srcBytes) ||
        !native_legacy_surface_bounds(dw,dh,dstStride,dstBytes,dstBytes) ||
        (uintptr_t)src>UINTPTR_MAX-srcBytes || (uintptr_t)dst>UINTPTR_MAX-dstBytes) return 0;
-    const int dx=(int)(((int64_t)sw<<16)/dw),dy=(int)(((int64_t)sh<<16)/dh);
-    int y=dy>>1;
+    // Precompute the horizontal sample LUT once per frame inside caller's row buffer
+    // (dw * 4 bytes) and write 32-bit pixels directly into the cacheable scanout buffer.
+    uint32_t *xLut=(uint32_t *)row;
+    const uint32_t dx=(uint32_t)(((uint64_t)sw<<16)/dw),dy=(uint32_t)(((uint64_t)sh<<16)/dh);
+    uint32_t x=dx>>1;
+    for(uint32_t j=0;j<dw;++j,x+=dx) xLut[j]=(x>>16);
+    uint32_t y=dy>>1;
+    const unsigned char *sBase=(const unsigned char *)src;
+    unsigned char *dBase=(unsigned char *)(uintptr_t)dst;
+    const uint32_t dw8=dw&~7U;
     for(uint32_t iy=0;iy<dh;++iy,y+=dy) {
-        const unsigned char *sr=(const unsigned char *)src+(uint64_t)(y>>16)*srcStride;
-        int x=dx>>1;
-        for(uint32_t j=0;j<dw;++j,x+=dx) {
-            const unsigned char *pixel=sr+(x>>16)*4;
-            row[j*4]=pixel[0];row[j*4+1]=pixel[1];row[j*4+2]=pixel[2];row[j*4+3]=pixel[3];
+        const uint32_t *sr=(const uint32_t *)(sBase+(uint64_t)(y>>16)*srcStride);
+        uint32_t *dr=(uint32_t *)(dBase+(uint64_t)iy*dstStride);
+        uint32_t j=0;
+        for(;j<dw8;j+=8) {
+            dr[j+0]=sr[xLut[j+0]];
+            dr[j+1]=sr[xLut[j+1]];
+            dr[j+2]=sr[xLut[j+2]];
+            dr[j+3]=sr[xLut[j+3]];
+            dr[j+4]=sr[xLut[j+4]];
+            dr[j+5]=sr[xLut[j+5]];
+            dr[j+6]=sr[xLut[j+6]];
+            dr[j+7]=sr[xLut[j+7]];
         }
-        if(!native_legacy_copy_pixels((volatile unsigned char *)dst+iy*dstStride,dstBytes-iy*dstStride,
-            dstStride,row,rowBytes,(uint64_t)dw*4,dw,1))return 0;
+        for(;j<dw;++j) dr[j]=sr[xLut[j]];
     }
     return 1;
 }

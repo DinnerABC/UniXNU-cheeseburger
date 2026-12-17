@@ -200,8 +200,13 @@ static void describe(unsigned index, IOService *media)
 
 // UUID inputs below are copied from existing signed policy/source and seed reports,
 // never from a photograph. Presence is observation, not a boot acceptance rule.
+#ifdef UNIXNU_OS_IOS16
+static const char *wanted[3]={"DADD93F8-DBBF-4B17-A1DF-0F11E64172F7",
+ "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1","C0E73A5C-74A5-4E41-9313-95E1ADA7EB4B"};
+#else
 static const char *wanted[3]={"04769D26-2CA0-4825-B443-E2E5F88300F2",
  "8846FE78-2910-4297-AF97-D59BB6F8FC16","D2420479-F58E-44C5-AB79-1815EC32C686"};
+#endif
 static char summaries[3][112];
 static void sample(unsigned index, uint64_t elapsed_ms, bool full)
 {

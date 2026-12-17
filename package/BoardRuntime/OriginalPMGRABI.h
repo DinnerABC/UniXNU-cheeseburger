@@ -3,7 +3,12 @@
 #include <IOKit/IOPMGR.h>
 class ApplePMGR : public IOPMGR {
  OSDeclareAbstractStructors(ApplePMGR)
- unsigned char originalPrivate[0x4b8a8-sizeof(IOPMGR)];
+#ifdef UNIXNU_OS_IOS16
+ static constexpr size_t kPmgrClassSize = 0x36968;
+#else
+ static constexpr size_t kPmgrClassSize = 0x4b8a8;
+#endif
+ unsigned char originalPrivate[kPmgrClassSize-sizeof(IOPMGR)];
 public:
  virtual void opaque177() = 0;
  virtual void opaque178() = 0;
@@ -140,6 +145,21 @@ public:
  virtual void opaque309() = 0;
  virtual void opaque310() = 0;
  virtual void opaque311() = 0;
+#ifdef UNIXNU_OS_IOS16
+ virtual uint32_t readAon();
+ virtual void writeAon(uint64_t);
+ virtual void opaque314() = 0;
+ virtual void opaque315() = 0;
+ virtual void opaque316() = 0;
+ virtual void opaque317() = 0;
+ virtual void opaque318() = 0;
+ virtual void opaque319() = 0;
+ virtual void opaque320() = 0;
+ virtual void opaque321() = 0;
+ virtual void opaque322() = 0;
+ virtual void opaque323() = 0;
+ virtual void opaque324() = 0;
+#else
  virtual void opaque312() = 0;
  virtual void opaque313() = 0;
  virtual void opaque314() = 0;
@@ -168,5 +188,10 @@ public:
  virtual void opaque337() = 0;
  virtual void opaque338() = 0;
  virtual void opaque339() = 0;
+#endif
 };
+#ifdef UNIXNU_OS_IOS16
+static_assert(sizeof(ApplePMGR)==0x36968,"Original provider storage");
+#else
 static_assert(sizeof(ApplePMGR)==0x4b8a8,"Original provider storage");
+#endif

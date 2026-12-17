@@ -25,6 +25,7 @@ static IOService *activeGOPPresenter,*activeGOPNub;
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height);
 extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
+extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
 volatile uint32_t native_legacy_gpu_fallbacks,native_legacy_gpu_last_status;
 static IOService *activeLegacyDisplay;
 // Keep one diagnostic mapping alive until reboot, even after backend stop.
@@ -145,8 +146,11 @@ void p21_swap_debug_observed(bool accepted,unsigned reason,const void *display,c
  memcpy(&sample.swap_id,q+788,4);
  memcpy(&sample.raw804,q+804,4);memcpy(&sample.raw808,q+808,4);memcpy(&sample.dummy,q+812,4);
  memcpy(&sample.request_w,q+816,4);memcpy(&sample.request_h,q+820,4);
- // Independently confirmed original slot-249 members in the pinned 21H461 family.
+#ifdef UNIXNU_OS_IOS16
+ memcpy(&sample.display_w,d+5208,4);memcpy(&sample.display_h,d+5212,4);
+#else
  memcpy(&sample.display_w,d+5808,4);memcpy(&sample.display_h,d+5812,4);
+#endif
  sample.gop_w=native_legacy_gop_width;sample.gop_h=native_legacy_gop_height;
  sample.self=(uintptr_t)display;sample.request=(uintptr_t)request;
  sample.mask=p21_swap_failed_fields(&sample);
@@ -170,7 +174,12 @@ static void recordRejectedSwap(unsigned reason,const void *request,const void *s
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(request);
     if(!bytes)return;
     native_legacy_rej_reason=reason;
-    uint64_t surfaces[4]={};memcpy(surfaces,bytes+2624,sizeof(surfaces));
+    uint64_t surfaces[4]={};
+#ifdef UNIXNU_OS_IOS16
+    memcpy(surfaces,bytes+2184,sizeof(surfaces));
+#else
+    memcpy(surfaces,bytes+2624,sizeof(surfaces));
+#endif
     for(unsigned i=0;i<4;++i)native_legacy_rej_surfaces[i]=surfaces[i];
     const unsigned stateOffsets[3]={792,796,800},optionOffsets[3]={804,808,812};
     for(unsigned i=0;i<3;++i){uint32_t a=0,b=0;memcpy(&a,bytes+stateOffsets[i],4);memcpy(&b,bytes+optionOffsets[i],4);
@@ -296,8 +305,13 @@ void native_legacy_gpu_fallback_observed(int status) {
 __attribute__((noinline)) void native_legacy_retirement_observed(IOService *display) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(display);
     uint64_t current=0,pending=0;uint32_t completed=0,presented=0,frames=0;
+#ifdef UNIXNU_OS_IOS16
+    memcpy(&current,bytes+4872,8);memcpy(&pending,bytes+4880,8);
+    memcpy(&completed,bytes+5220,4);memcpy(&presented,bytes+5224,4);memcpy(&frames,bytes+252,4);
+#else
     memcpy(&current,bytes+5472,8);memcpy(&pending,bytes+5480,8);
     memcpy(&completed,bytes+5820,4);memcpy(&presented,bytes+5824,4);memcpy(&frames,bytes+252,4);
+#endif
     native_legacy_retired_current=current;native_legacy_retired_pending=pending;
     native_legacy_retired_generation=completed;native_legacy_presented_generation=presented;native_legacy_retired_frames=frames;
     native_legacy_retirement_calls=native_legacy_retirement_calls+1;
@@ -327,14 +341,24 @@ void native_legacy_registration_observed(IOService *display) {
     }
     OSSafeReleaseNULL(xml);
 }
+static uint32_t stepOpenLogged=0,stepRcLogged=0;
 void native_legacy_client_enter(task_t task,uint32_t type) {
     native_legacy_client_calls=native_legacy_client_calls+1;native_legacy_client_task=(uintptr_t)task;
     native_legacy_client_type=type;native_legacy_client_pid=task?proc_pid((proc_t)get_bsdtask_info(task)):0;
+    if(&cheeseburger_bootlog_step && native_legacy_client_pid) {
+        char pname[24]={};proc_name(native_legacy_client_pid,pname,sizeof pname);
+        if(strcmp(pname,"IOMFB_FDR_Loader") && strcmp(pname,"IOMFB_bics_daemon") && strncmp(pname,"MobileGestalt",13)) {
+            if(__atomic_fetch_add(&stepOpenLogged,1,__ATOMIC_RELAXED)<4) {
+                char tag[48];snprintf(tag,sizeof tag,"fb_op_%.12s_p%d_t%u",pname,native_legacy_client_pid,type);
+                cheeseburger_bootlog_step(tag);
+            }
+        }
+    }
 }
 // Every framebuffer user client seen (object, pid), with what it does: the original client's vtable is copied and two entries (externalMethod, slot 168,
 // and registerNotificationPort(port,type,refCon), slot 175) are pointed at wrappers that count and forward to the original function. The original code
 // is not touched; only this object's vptr names the copy. XNU's ARM64 vptr points at slot 0 (the original code dispatches with ldr x8,[vptr,#slot*8]).
-enum {kSeenClients=8,kSelectors=96,kRegEvents=8,kVtableSlots=256};
+enum {kSeenClients=16,kSelectors=96,kRegEvents=8,kVtableSlots=256};
 // Bounded event ring for the selectors that decide whether the render server
 // ever configures the display. Read-only: wrappers never change a return value.
 // The ring records ticks, pid, client generation, selector, up to four scalar
@@ -352,13 +376,27 @@ struct ClientStat {
     uint32_t seq_count;struct {uint32_t a,b,c,status,done,presented;} seq[24];
     char name[24];uint32_t entries,exits,active,last_enter,last_leave,last_rc;
     uintptr_t original_external,original_register;
+    uintptr_t *vtable_copy;
 };
-static ClientStat seenClients[kSeenClients];static unsigned seenClientCount;
+static ClientStat seenClients[kSeenClients];
+static unsigned seenClientCount;
+static volatile uint32_t seenClientsLock;
+static inline void lockSeen(void) {
+    while(__atomic_exchange_n(&seenClientsLock,1u,__ATOMIC_ACQUIRE)){}
+}
+static inline void unlockSeen(void) {
+    __atomic_store_n(&seenClientsLock,0u,__ATOMIC_RELEASE);
+}
 typedef IOReturn (*ExternalFn)(IOUserClient *,uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *);
 typedef IOReturn (*RegisterFn)(IOUserClient *,mach_port_t,UInt32,UInt32);
 static ClientStat *statFor(IOUserClient *client) {
-    for(unsigned i=0;i<seenClientCount;++i)if(seenClients[i].object==(uintptr_t)client)return &seenClients[i];
-    return nullptr;
+    ClientStat *found=nullptr;
+    lockSeen();
+    for(unsigned i=0;i<seenClientCount;++i) {
+        if(seenClients[i].object==(uintptr_t)client){found=&seenClients[i];break;}
+    }
+    unlockSeen();
+    return found;
 }
 static uint64_t fbTicks(void){uint64_t v;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(v));return v;}
 static void fbRecord(int pid,unsigned gen,uint32_t selector,const IOExternalMethodArguments *args,IOReturn status){
@@ -377,11 +415,30 @@ static void fbRecord(int pid,unsigned gen,uint32_t selector,const IOExternalMeth
 }
 static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExternalMethodArguments *args,IOExternalMethodDispatch *dispatch,OSObject *target,void *ref) {
     ClientStat *stat=statFor(client);
-    if(stat){__atomic_add_fetch(&stat->entries,1,__ATOMIC_RELAXED);__atomic_add_fetch(&stat->active,1,__ATOMIC_RELAXED);stat->last_enter=selector;}
-    IOReturn status=stat?reinterpret_cast<ExternalFn>(stat->original_external)(client,selector,args,dispatch,target,ref):kIOReturnNotAttached;
-    if(stat)fbRecord(stat->pid,stat->gen,selector,args,status);
+    uintptr_t origExt=0;
+    int pid=0;unsigned gen=0;char pname[24]={};
+    if(stat){
+        __atomic_add_fetch(&stat->entries,1,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&stat->active,1,__ATOMIC_RELAXED);
+        stat->last_enter=selector;
+        origExt=__atomic_load_n(&stat->original_external,__ATOMIC_ACQUIRE);
+        pid=stat->pid;gen=stat->gen;memcpy(pname,stat->name,sizeof pname);
+    }
+    static uint32_t stepExtLogged=0,stepSwapSelLogged=0;
+    if(&cheeseburger_bootlog_step && stat && strncmp(pname,"MobileGestalt",13) && __atomic_fetch_add(&stepExtLogged,1,__ATOMIC_RELAXED)<2) {
+        char tag[48];snprintf(tag,sizeof tag,"fb_ex_p%d_s%u",pid,selector);
+        cheeseburger_bootlog_step(tag);
+    }
+    if(&cheeseburger_bootlog_step && (selector==4||selector==5||selector==6) && !__atomic_exchange_n(&stepSwapSelLogged,1,__ATOMIC_ACQ_REL)) {
+        char tag[48];snprintf(tag,sizeof tag,"fb_swsel_%u",selector);
+        cheeseburger_bootlog_step(tag);
+    }
+    IOReturn status=origExt?reinterpret_cast<ExternalFn>(origExt)(client,selector,args,dispatch,target,ref):kIOReturnNotAttached;
+    if(stat)fbRecord(pid,gen,selector,args,status);
     if(stat) {
-        stat->last_leave=selector;stat->last_rc=(uint32_t)status;__atomic_add_fetch(&stat->exits,1,__ATOMIC_RELAXED);__atomic_sub_fetch(&stat->active,1,__ATOMIC_RELAXED);
+        stat->last_leave=selector;stat->last_rc=(uint32_t)status;
+        __atomic_add_fetch(&stat->exits,1,__ATOMIC_RELAXED);
+        __atomic_sub_fetch(&stat->active,1,__ATOMIC_RELAXED);
         if(selector==6 && args && args->scalarInput && args->scalarInputCount>=3) {
             const uint64_t *in=args->scalarInput;
             if(!stat->sel6_distinct && !stat->sel6_first[0] && !stat->sel6_first[1])memcpy(stat->sel6_first,in,sizeof stat->sel6_first);
@@ -392,7 +449,12 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
             if(stat->seq_count<24){
                 auto &e=stat->seq[stat->seq_count++];e.a=(uint32_t)in[0];e.b=(uint32_t)in[1];e.c=(uint32_t)in[2];e.status=(uint32_t)status;
                 const unsigned char *object=reinterpret_cast<const unsigned char *>(native_legacy_object);
-                e.done=e.presented=0;if(object){memcpy(&e.done,object+5820,4);memcpy(&e.presented,object+5824,4);}
+                e.done=e.presented=0;
+#ifdef UNIXNU_OS_IOS16
+                if(object){memcpy(&e.done,object+5220,4);memcpy(&e.presented,object+5224,4);}
+#else
+                if(object){memcpy(&e.done,object+5820,4);memcpy(&e.presented,object+5824,4);}
+#endif
             }
             if(at>=0){++stat->sel6_calls[at];if(status)++stat->sel6_fails[at];stat->sel6_status[at]=(uint32_t)status;}
         }
@@ -403,30 +465,90 @@ static IOReturn wrappedExternal(IOUserClient *client,uint32_t selector,IOExterna
 }
 static IOReturn wrappedRegister(IOUserClient *client,mach_port_t port,UInt32 type,UInt32 refCon) {
     ClientStat *stat=statFor(client);
-    IOReturn status=stat?reinterpret_cast<RegisterFn>(stat->original_register)(client,port,type,refCon):kIOReturnNotAttached;
+    uintptr_t origReg=stat?__atomic_load_n(&stat->original_register,__ATOMIC_ACQUIRE):0;
+    IOReturn status=origReg?reinterpret_cast<RegisterFn>(origReg)(client,port,type,refCon):kIOReturnNotAttached;
     if(stat && stat->regs<kRegEvents){auto &e=stat->reg[stat->regs++];e.type=type;e.port=(uint64_t)(uintptr_t)port;e.ref=refCon;e.status=(uint32_t)status;}
     return status;
 }
 static void interpose(IOUserClient *client,int pid) {
-    if(seenClientCount>=kSeenClients)return;
-    ClientStat &stat=seenClients[seenClientCount];
-    memset(&stat,0,sizeof stat);
+    unsigned enable=1;
+    PE_parse_boot_argn("cb-fb-interpose",&enable,sizeof(enable));
+    if(!enable || !client)return;
     uintptr_t *vtable=*reinterpret_cast<uintptr_t **>(client);
+    if(!vtable)return;
+    lockSeen();
+    ClientStat *slot=nullptr;
+    for(unsigned i=0;i<seenClientCount;++i) {
+        if(seenClients[i].object==(uintptr_t)client){slot=&seenClients[i];break;}
+    }
+    if(slot) {
+        uintptr_t *copy=slot->vtable_copy;
+        if(copy && vtable==copy) {
+            slot->pid=pid;slot->gen=++fbGeneration;proc_name(pid,slot->name,sizeof slot->name);
+            unlockSeen();return;
+        }
+        uintptr_t origExt=vtable[168],origReg=vtable[175];
+        if(origExt==(uintptr_t)&wrappedExternal || origReg==(uintptr_t)&wrappedRegister) {
+            unlockSeen();return;
+        }
+        if(!copy) {
+            unlockSeen();
+            copy=static_cast<uintptr_t *>(IOMalloc(kVtableSlots*sizeof(uintptr_t)));
+            if(!copy)return;
+            lockSeen();
+            slot->vtable_copy=copy;
+        }
+        memcpy(copy,vtable,kVtableSlots*sizeof(uintptr_t));
+        uintptr_t savedExt=slot->original_external,savedReg=slot->original_register;
+        memset(slot,0,sizeof(*slot));
+        slot->vtable_copy=copy;
+        slot->object=(uintptr_t)client;slot->pid=pid;slot->gen=++fbGeneration;
+        proc_name(pid,slot->name,sizeof slot->name);
+        slot->original_external=origExt?origExt:savedExt;
+        slot->original_register=origReg?origReg:savedReg;
+        copy[168]=(uintptr_t)&wrappedExternal;
+        copy[175]=(uintptr_t)&wrappedRegister;
+        __atomic_store_n(reinterpret_cast<uintptr_t **>(client),copy,__ATOMIC_RELEASE);
+        unlockSeen();
+        return;
+    }
+    if(seenClientCount>=kSeenClients){unlockSeen();return;}
+    uintptr_t origExt=vtable[168],origReg=vtable[175];
+    if(origExt==(uintptr_t)&wrappedExternal || origReg==(uintptr_t)&wrappedRegister){unlockSeen();return;}
+    unlockSeen();
     uintptr_t *copy=static_cast<uintptr_t *>(IOMalloc(kVtableSlots*sizeof(uintptr_t)));
     if(!copy)return;
     memcpy(copy,vtable,kVtableSlots*sizeof(uintptr_t));
-    stat.object=(uintptr_t)client;stat.pid=pid;stat.gen=++fbGeneration;proc_name(pid,stat.name,sizeof stat.name);stat.original_external=copy[168];stat.original_register=copy[175];
-    copy[168]=(uintptr_t)&wrappedExternal;copy[175]=(uintptr_t)&wrappedRegister;
-    ++seenClientCount;
-    *reinterpret_cast<uintptr_t **>(client)=copy;
+    copy[168]=(uintptr_t)&wrappedExternal;
+    copy[175]=(uintptr_t)&wrappedRegister;
+    lockSeen();
+    for(unsigned i=0;i<seenClientCount;++i) {
+        if(seenClients[i].object==(uintptr_t)client){unlockSeen();IOFree(copy,kVtableSlots*sizeof(uintptr_t));return;}
+    }
+    if(seenClientCount>=kSeenClients){unlockSeen();IOFree(copy,kVtableSlots*sizeof(uintptr_t));return;}
+    unsigned idx=seenClientCount;
+    ClientStat &stat=seenClients[idx];
+    memset(&stat,0,sizeof stat);
+    stat.object=(uintptr_t)client;stat.pid=pid;stat.gen=++fbGeneration;
+    proc_name(pid,stat.name,sizeof stat.name);
+    stat.original_external=origExt;stat.original_register=origReg;
+    stat.vtable_copy=copy;
+    __atomic_store_n(&seenClientCount,idx+1,__ATOMIC_RELEASE);
+    __atomic_store_n(reinterpret_cast<uintptr_t **>(client),copy,__ATOMIC_RELEASE);
+    unlockSeen();
 }
 // The display object's state words the original wait selector tests (offsets 5832..5864, as dwords), for the log.
 extern "C" unsigned native_legacy_state_words(char *out,unsigned cap) {
     out[0]=0;
     const unsigned char *object=reinterpret_cast<const unsigned char *>(native_legacy_object);
     if(!object)return 0;
+#ifdef UNIXNU_OS_IOS16
+    unsigned at=snprintf(out,cap,"d+5208:");
+    for(unsigned o=5208;o<5272 && at+16<cap;o+=4){uint32_t v;memcpy(&v,object+o,4);at+=snprintf(out+at,cap-at," %x",v);}
+#else
     unsigned at=snprintf(out,cap,"d+5808:");
     for(unsigned o=5808;o<5872 && at+16<cap;o+=4){uint32_t v;memcpy(&v,object+o,4);at+=snprintf(out+at,cap-at," %x",v);}
+#endif
     return at;
 }
 // One row per recorded framebuffer selector event, oldest first. The tick column
@@ -474,9 +596,19 @@ extern "C" unsigned native_legacy_clients_dump(char *out,unsigned cap) {
     return at;
 }
 void native_legacy_client_observed(IOReturn status,IOUserClient *client) {
-    if(client && !status)interpose(client,native_legacy_client_pid);
+    int pid=proc_selfpid();
+    if(client && !status)interpose(client,pid);
     native_legacy_client_status=status;native_legacy_client_object=(uintptr_t)client;
     if(client)strlcpy(native_legacy_client_class,client->getMetaClass()->getClassName(),sizeof(native_legacy_client_class));
+    if(&cheeseburger_bootlog_step && pid) {
+        char pname[24]={};proc_name(pid,pname,sizeof pname);
+        if(strcmp(pname,"IOMFB_FDR_Loader") && strcmp(pname,"IOMFB_bics_daemon") && strncmp(pname,"MobileGestalt",13)) {
+            if(__atomic_fetch_add(&stepRcLogged,1,__ATOMIC_RELAXED)<4) {
+                char tag[48];snprintf(tag,sizeof tag,"fb_rc_p%d_%x",pid,(unsigned)status);
+                cheeseburger_bootlog_step(tag);
+            }
+        }
+    }
     native_legacy_client_checkpoint();
 }
 __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *object,IOMemoryMap *mapping,uint32_t width,uint32_t height) {
@@ -529,6 +661,10 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
 }
 __attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slot,void *object,void *caller) {
     native_legacy_guard_slot=slot;native_legacy_guard_object=(uintptr_t)object;native_legacy_guard_caller=(uintptr_t)caller;
+    if(&cheeseburger_bootlog_step) {
+        char tag[64];snprintf(tag,sizeof tag,"fb_leaf_%u_%llx",slot,(unsigned long long)((uintptr_t)caller - vm_kernel_slide));
+        cheeseburger_bootlog_step(tag);
+    }
     panic("NativeLegacyDisplay: leaf=%u caller=%llx stage=%u PM=%u swap=%u/%u copy=%08x bytes=%llu retire=%u handoff=%u/%u",
       slot,(uint64_t)(uintptr_t)caller,native_legacy_stage,native_legacy_pm_stage,
       native_legacy_swap_validation_result,native_legacy_swap_validation_reason,
@@ -582,6 +718,7 @@ extern "C" void cheeseburger_touch_probe(void);
 extern "C" void cheeseburger_usb_probe(void);
 extern "C" void cheeseburger_disp_probe(void);
 extern "C" void cheeseburger_gpu_probe(void);
+extern "C" void cheeseburger_cpufreq_probe(void);
 extern "C" void cheeseburger_auto_reset_start(void);
 void native_legacy_display_late_probe(void) {
     native_hid_input_probe();
@@ -590,6 +727,7 @@ void native_legacy_display_late_probe(void) {
     cheeseburger_usb_probe();
     cheeseburger_disp_probe();
     cheeseburger_gpu_probe();
+    cheeseburger_cpufreq_probe();
     cheeseburger_auto_reset_start();
     native_keystore_probe();
     /* Unselected board peripheral; no MSM8998 provider qualified. */
@@ -632,6 +770,15 @@ void native_legacy_display_late_probe(void) {
                     const char type[]="display-subsystem";OSData *data=OSData::withBytes(type,sizeof(type));
                     if(displayTreeParent && data && nub->setProperty("device_type",data)) {
                         nub->setName("gop-display",gIODTPlane);dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane);
+#ifdef UNIXNU_OS_IOS16
+                        // Publish dot-pitch (OnePlus 5 5.5" 1080x1920 = 401 ppi) and canvas dimensions
+                        // so IOMobileFramebufferUserClient sel 28 (GetDotPitch) and IOMobileFramebuffer.framework
+                        // succeed on iOS 16.7.16 (20H392) without affecting iPadOS 17.
+                        const uint32_t dotPitch=401,canvasW=(uint32_t)video.v_width,canvasH=(uint32_t)video.v_height;
+                        if(OSData *d=OSData::withBytes(&dotPitch,sizeof(dotPitch))){nub->setProperty("dot-pitch",d);d->release();}
+                        if(OSData *d=OSData::withBytes(&canvasW,sizeof(canvasW))){nub->setProperty("canvas-width",d);d->release();}
+                        if(OSData *d=OSData::withBytes(&canvasH,sizeof(canvasH))){nub->setProperty("canvas-height",d);d->release();}
+#endif
                     }
                     OSSafeReleaseNULL(data);native_legacy_dt_attached=dtAttached;
                 }

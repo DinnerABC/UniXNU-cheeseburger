@@ -1,6 +1,6 @@
 --- a/osfmk/arm64/start.s
 +++ b/osfmk/arm64/start.s
-@@ -623,6 +623,94 @@
+@@ -623,6 +623,98 @@
  	// the early debugger rather than corrupting memory or forging a map.
  	b Lbootstrap_tables_exhausted
  Lbootstrap_tables_ready:
@@ -90,7 +90,11 @@
 +
 +	b Lp21_fb_guard_done
 +Lp21_fb_guard_failed:
-+	b Lp21_fb_guard_failed
++	// Early pre-VM framebuffer alias skipped (e.g. 4 GiB RAM shares L1 slot 2);
++	// arm_init() maps args->Video via ml_io_map_wcomb right after arm_vm_init().
++	str xzr, [x8, #128]
++	str xzr, [x8, #232]
++	dsb sy
 +Lp21_fb_guard_done:
  	/* Ensure TTEs are visible */
  	dsb		ish
@@ -181,7 +185,7 @@
  	boot_progress_init();
  
  #if __arm64__
-@@ -532,7 +540,15 @@
+@@ -532,7 +540,24 @@
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	boot_progress_stage("arm_vm_init enter");
@@ -189,6 +193,15 @@
 + uint64_t p21_fb_phys=p6_diag_record[16],p21_fb_bytes=p6_diag_record[17];
 + p6_diag_record[16]=0; /* Do not use the physical alias during VM replacement. */
  	arm_vm_init(xmaxmem, args);
++ if(!p21_fb_phys && args->Video.v_baseAddr && args->Video.v_rowBytes && args->Video.v_height) {
++  uint64_t fb_sz=((uint64_t)args->Video.v_rowBytes*(uint64_t)args->Video.v_height+4095ULL)&~4095ULL;
++  if(fb_sz && fb_sz<=0x1000000ULL) {
++   p21_fb_phys=args->Video.v_baseAddr;
++   p21_fb_bytes=fb_sz;
++   p6_diag_record[17]=fb_sz;
++   p6_diag_record[26]=args->Video.v_rowBytes;
++  }
++ }
 + if(p21_fb_phys && p21_fb_bytes && p21_fb_bytes<=0x1000000ULL) {
 +  p6_diag_record[16]=(uint64_t)ml_io_map_wcomb((vm_offset_t)p21_fb_phys,(vm_size_t)p21_fb_bytes);
 +  p6_diag_record[29]=p21_fb_phys;

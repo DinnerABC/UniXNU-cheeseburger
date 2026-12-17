@@ -77,7 +77,11 @@ static int verifiedVolumeQuery(dev_t device, const char *expectedUUID, uint8_t *
 
 extern "C" int native_verified_block_root_authorized(dev_t device)
 {
+#ifdef UNIXNU_OS_IOS16
+  return verifiedVolumeQuery(device, "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7", nullptr);
+#else
   return verifiedVolumeQuery(device, "04769D26-2CA0-4825-B443-E2E5F88300F2", nullptr);
+#endif
 }
 
 extern "C" int native_verified_block_manifest_sha384(dev_t device, const char *uuid, uint8_t digest[48])

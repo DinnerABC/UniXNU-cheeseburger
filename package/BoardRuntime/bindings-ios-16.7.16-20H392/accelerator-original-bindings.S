@@ -1,0 +1,6 @@
+.globl __ZN15IOAcceleratorES10gMetaClassE
+.set __ZN15IOAcceleratorES10gMetaClassE, 0xfffffff006bb6448
+.globl __ZN15IOAcceleratorESC2EPK11OSMetaClass
+.set __ZN15IOAcceleratorESC2EPK11OSMetaClass, 0xfffffff005b45228
+.globl __ZN15IOAcceleratorESD2Ev
+.set __ZN15IOAcceleratorESD2Ev, 0xfffffff005b4526c

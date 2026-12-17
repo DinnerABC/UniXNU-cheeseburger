@@ -55,6 +55,7 @@ extern "C" int cheeseburger_dpu_capture(uint64_t);
 extern "C" int cheeseburger_dpu_halt_handoff(uint64_t,uint32_t,uint32_t,uint32_t);
 extern "C" volatile uint32_t native_adreno_dpu[16];
 extern "C" volatile uint32_t native_adreno_dpu_ext[16];
+extern "C" void p8_fb_checkpoint_square(unsigned int, uint32_t) __attribute__((weak_import));
 int native_legacy_scanout_flip(uint64_t,uint32_t,uint32_t,uint32_t,uint32_t,volatile uint64_t *);
 volatile uint64_t cb_gpu_paths[8];
 volatile uint64_t native_adreno_probe_exec;
@@ -718,8 +719,12 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
        IOLog("CB GPU highcp: exit rc=%d\n",hcrc);
        const int bbrc=cheeseburger_gpu_bigbo_test();
        IOLog("CB GPU bigbo: exit rc=%d\n",bbrc);
-       const int frc=cheeseburger_gpu_scanout_flip_test();
-       IOLog("CB GPU flip: exit rc=%d\n",frc);
+       unsigned flipTest=0;
+       PE_parse_boot_argn("cheeseburger-gpu-flip-test",&flipTest,sizeof flipTest);
+       if(flipTest){
+        const int frc=cheeseburger_gpu_scanout_flip_test();
+        IOLog("CB GPU flip: exit rc=%d\n",frc);
+       }
        // The IR3/CS path needs the SP core domain up, which costs a halt/resume
        // of the live CP; keep it opt-in until this round's device result proves
        // the transition, so a normal boot never enters it.
@@ -729,6 +734,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
         const int crc2=cheeseburger_gpu_compute_band_test();
         IOLog("CB GPU compute: exit rc=%d\n",crc2);
        }
+       if(&p8_fb_checkpoint_square)p8_fb_checkpoint_square(3,0xffffff00U);
       }
      } }
    cb_cp[48]=m.read(CheeseburgerGpu::TrustControl);

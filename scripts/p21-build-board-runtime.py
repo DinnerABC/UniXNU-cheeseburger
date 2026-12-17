@@ -50,8 +50,28 @@ U_VR = T / 'kits/VerifiedRoot'
 if not U_VR.is_dir():
     U_VR = R.parent / 'UniXNU/kits/VerifiedRoot'
 
-POLICIES = Path(os.environ.get('UNIXNU_POLICIES_DIR') or (R.parent / 'inputs/policies')).resolve()
+def resolve_os_profile(tree_root):
+    raw = os.environ.get('UNIXNU_OS_PROFILE', '').strip()
+    if raw:
+        p = Path(raw)
+        return p.parent.name if p.name == 'profile.toml' else p.name
+    return tree_root.parents[1].name if len(tree_root.parents) >= 2 else ''
+
+OS_PROFILE = resolve_os_profile(T)
+IS_IOS16 = OS_PROFILE.startswith('ios-16.')
+BINDINGS_DIR = (S / f'bindings-{OS_PROFILE}') if (OS_PROFILE and (S / f'bindings-{OS_PROFILE}').is_dir()) else S
+default_policies = R.parent / f'inputs/policies-{OS_PROFILE}'
+if not (OS_PROFILE and default_policies.is_dir()):
+    default_policies = R.parent / 'inputs/policies'
+POLICIES = Path(os.environ.get('UNIXNU_POLICIES_DIR') or default_policies).resolve()
+if IS_IOS16:
+    if BINDINGS_DIR == S:
+        raise SystemExit(f'Missing iOS 16 bindings directory for {OS_PROFILE}: {S / f"bindings-{OS_PROFILE}"}')
+    if POLICIES == (R.parent / 'inputs/policies').resolve():
+        raise SystemExit(f'Missing iOS 16 policies directory for {OS_PROFILE}: {R.parent / f"inputs/policies-{OS_PROFILE}"}')
 GPU_FW = Path(os.environ.get('UNIXNU_GPU_FIRMWARE_DIR') or (R.parent / 'inputs/gpu-firmware')).resolve()
+OS_CPP_FLAGS = ['-DUNIXNU_OS_IOS16=1'] if IS_IOS16 else []
+ASM_TARGET = 'arm64-apple-ios16.0' if IS_IOS16 else 'arm64-apple-ios17.0'
 LLVM_OBJCOPY = find_llvm_tool('llvm-objcopy')
 
 def emit_firmware_header(out_path, var_prefix, magic, ids, blobs):
@@ -159,6 +179,7 @@ def compile_unit(src, name=None, flags=(), late=False):
         '-I', str(U_VR / 'include'),
         '-Wno-error',
         '-mgeneral-regs-only',
+        *OS_CPP_FLAGS,
         *flags,
     ]
     run(cmd, name + '-compile', rec['directory'])
@@ -192,7 +213,7 @@ cpp = [
     'CheeseburgerUsb', 'CheeseburgerDispProbe', 'CheeseburgerGpuProbe', 'CheeseburgerGpuSmmu',
     'CheeseburgerGpuSmmu4K', 'CheeseburgerGpuCp', 'CheeseburgerGpuService',
     'CheeseburgerDpuScanout', 'CheeseburgerGpuAccelerator', 'CheeseburgerGpuPas',
-    'CheeseburgerAutoReset', 'NativeKeyStoreEvents', 'KeyStoreProbe', 'KeyStoreFixture',
+    'CheeseburgerAutoReset', 'CheeseburgerCpuFreq', 'NativeKeyStoreEvents', 'KeyStoreProbe', 'KeyStoreFixture',
 ]
 late = {
     'NativeUfs', 'CheeseburgerPlatformPower', 'NativeRamBlock', 'NativeLegacyDisplay',
@@ -233,7 +254,7 @@ for n in ['verified_root', 'xnu_crypto']:
 bindings = {}
 binding_sources = []
 for n in ['display', 'hid', 'pmgr', 'ufs', 'ram', 'accelerator']:
-    src = S / (n + '-original-bindings.S')
+    src = BINDINGS_DIR / (n + '-original-bindings.S')
     binding_sources.append({'source': str(src.relative_to(R)), 'sha256': hashlib.sha256(src.read_bytes()).hexdigest()})
     for line in src.read_text().splitlines():
         if line.startswith('.set '):
@@ -245,7 +266,7 @@ for n in ['display', 'hid', 'pmgr', 'ufs', 'ram', 'accelerator']:
 src = O / 'original-bindings.S'
 src.write_text(''.join('.globl ' + s + '\n.set ' + s + ', ' + hex(a) + '\n' for s, a in sorted(bindings.items())))
 obj = O / 'original-bindings.o'
-run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-c', src, '-o', obj], 'original-bindings')
+run(['xcrun', 'clang', '-target', ASM_TARGET, '-c', src, '-o', obj], 'original-bindings')
 compiled.append(obj)
 (O / 'original-bindings.json').write_text(json.dumps({
     'sources': binding_sources,
@@ -285,7 +306,7 @@ policy.write_text(
     '.quad 2\n'
 )
 obj = O / 'verified-policy.o'
-run(['xcrun', 'clang', '-target', 'arm64-apple-ios17.0', '-c', policy, '-o', obj], 'verified-policy')
+run(['xcrun', 'clang', '-target', ASM_TARGET, '-c', policy, '-o', obj], 'verified-policy')
 compiled.append(obj)
 
 archive = O / 'libCheeseburgerRuntime.a'
@@ -295,6 +316,10 @@ run(['xcrun', 'ar', 'rcs', archive, *compiled], 'archive')
 (O / 'commands.json').write_text(json.dumps(commands, indent=2) + '\n')
 (O / 'result.json').write_text(json.dumps({
     'result': 'BOARD_RUNTIME_SOURCE_BUILD_PASS',
+    'os_profile': OS_PROFILE,
+    'is_ios16': IS_IOS16,
+    'bindings_dir': str(BINDINGS_DIR),
+    'policies_dir': str(POLICIES),
     'objects': len(compiled),
     'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
     'old_objects_reused': False,
@@ -315,4 +340,4 @@ report = {
     'old_objects_reused': False,
 }
 (dest / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
-print('Source-only board runtime built', len(compiled), 'objects')
+print(f'Source-only board runtime built {len(compiled)} objects (os={OS_PROFILE}, ios16={IS_IOS16}, bindings={BINDINGS_DIR.name}, policies={POLICIES.name})')

@@ -13,6 +13,9 @@
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned,void *,void *);
+extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
+extern "C" void p8_fb_checkpoint_square(unsigned int, uint32_t) __attribute__((weak_import));
+extern "C" void p8_fb_ui_takeover(void) __attribute__((weak_import));
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *,uint32_t,uint32_t);
 extern "C" void native_legacy_registration_observed(IOService *);
@@ -79,13 +82,18 @@ static const uint32_t kBits[8]={0x1,0x2,0x4,0x8,0x10,0x20,0x800,0x1000};
 static bool prepare(uint32_t gop){
  if(!ready){ready=true;found=false;if(!attach())return false;
   for(unsigned i=0;i<8;++i){if(rd(kPipes[i]+0x14)==gop){pipeOff=kPipes[i];pipeBit=kBits[i];gopAddr=gop;
-   gopStride=rd(pipeOff+0x24);found=true;if(&cb_disp[0])cb_disp[123]|=0x10000u;break;}}
+   gopStride=rd(pipeOff+0x24);lastAddr=gop;found=true;if(&cb_disp[0])cb_disp[123]|=0x10000u;break;}}
   if(!found)return false;}
- return found && gopAddr==gop && rd(pipeOff+0x14)==gop;
+ const uint32_t expect=lastAddr?lastAddr:gop;
+ return found && gopAddr==gop && rd(pipeOff+0x14)==expect;
 }
 static void restore(uint32_t addr,uint32_t stride){
  wr(pipeOff+0x14,addr);wr(pipeOff+0x24,stride);
  if(ctl>=0){uint32_t b=0x2000+0x200u*unsigned(ctl);wr(b+0x18,pipeBit|0x40u);wr(b+0x1c,1);}
+ if(addr==gopAddr)lastAddr=gopAddr;
+}
+static void ensureGop(){
+ if(found && lastAddr && lastAddr!=gopAddr){restore(gopAddr,gopStride);}
 }
 static bool commit(uint32_t addr,uint32_t stride){
  uint32_t mask=pipeBit|0x40u;           // pipe + LM0
@@ -123,10 +131,20 @@ static bool commitTimed(uint32_t addr,uint32_t stride,uint32_t *latchUs){
 static bool present(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t gop){
  if(!memory||!stride||!width||!height)return false;
  if(!prepare(gop))return false;
- if(stride*height>(uint64_t)memory->getLength()||stride>0xffffu)return false;
+ const uint64_t active=stride*(uint64_t)height;
+ if(active>(uint64_t)memory->getLength()||stride>0xffffu)return false;
  IOByteCount len=0;IOPhysicalAddress pa=memory->getPhysicalSegment(0,&len,kIOMemoryMapperNone);
  // MDP SRC0 is 32-bit; a truncated physical address would scan unrelated memory.
- if(!pa||(pa>>32)||len<stride*(uint64_t)height)return false;
+ if(!pa||(pa>>32)||len<active)return false;
+ // Clean CPU dcache before MDP5 DMA fetch so software-rendered surfaces are visible in DRAM.
+ if(IOMemoryMap *m=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache)){
+  if(m->getVirtualAddress()){
+   const unsigned flushLen=(unsigned)(active<m->getLength()?active:m->getLength());
+   flush_dcache((vm_offset_t)m->getVirtualAddress(),flushLen,FALSE);
+   __asm__ volatile("dsb sy" ::: "memory");
+  }
+  m->release();
+ }
  if((uint32_t)pa==lastAddr)return true;             // same buffer as last frame
  if(!commit((uint32_t)pa,(uint32_t)stride))return false;
  lastAddr=(uint32_t)pa;return true;
@@ -220,8 +238,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t vsyncInterval=0,vsyncNext=0;
     unsigned vsyncHz=0;
     bool vsyncArmed=false;
+#ifdef UNIXNU_OS_IOS16
+    static constexpr size_t kVsyncQueueOff = 4992;
+    static constexpr unsigned kStateSetterSlot = 336;
+    static constexpr size_t kReqSurfacesOff = 2184;
+#else
+    static constexpr size_t kVsyncQueueOff = 5592;
+    static constexpr unsigned kStateSetterSlot = 354;
+    static constexpr size_t kReqSurfacesOff = 2624;
+#endif
     bool vsyncWanted() const {
-        const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+5592,sizeof(head));return head;
+        const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kVsyncQueueOff,sizeof(head));return head;
     }
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
     // the last client is removed.
@@ -287,7 +314,7 @@ public:
     void announcePoweredByFirmware() {
         struct StateRequest {uint32_t skipRequested,requested,skipPowered,powered;uint8_t changed;uint8_t pad[11];} request={1,0,0,1,1,{}};
         typedef int (*Setter)(void *,StateRequest *,bool);
-        Setter setter=reinterpret_cast<Setter *>(*reinterpret_cast<void **>(this))[354];
+        Setter setter=reinterpret_cast<Setter *>(*reinterpret_cast<void **>(this))[kStateSetterSlot];
         setter(this,&request,false);
     }
     bool start(IOService *provider) override {
@@ -296,6 +323,10 @@ public:
     }
     bool startDisplay(IOService *provider) {
         if(!IOMobileFramebufferLegacy::start(provider))return false;
+#ifdef UNIXNU_OS_IOS16
+        setProperty("external",kOSBooleanFalse);
+        setProperty("DisplayPipePlaneBaseAlignment",64ULL,32);
+#endif
         if(primary && bootMapping)announcePoweredByFirmware();
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-pm",&enabled,sizeof(enabled));
         if(!enabled)return true;
@@ -373,6 +404,9 @@ public:
         if(enabled!=1 || transferred || !logicalPM || !bootMapping || !primary)return;
         const OriginalLegacySwapRequest *request=pendingSwapRequest();
         if(!request || !isValidated(request))return;
+        static uint32_t stepKickLogged=0;
+        if(&cheeseburger_bootlog_step && !__atomic_exchange_n(&stepKickLogged,1,__ATOMIC_ACQ_REL))
+            cheeseburger_bootlog_step("fb_kick_in");
         // This bounded first-frame transfer preserves the original queue's
         // resource ownership. Separately gated retirement follows the copy;
         // neither path signals a hardware fence, announces a vblank or
@@ -381,7 +415,7 @@ public:
         // The separate original software-renderer experiment uses completed
         // synchronous CPU surfaces, with no GPU or display fence fabricated.
         OSObject *surface=nullptr;
-        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+2624,sizeof(surface));
+        memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kReqSurfacesOff,sizeof(surface));
         if(!surface) {
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
@@ -393,6 +427,7 @@ public:
                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
             }
             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            flippath::ensureGop();
             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
@@ -438,15 +473,17 @@ public:
                   native_adreno_dpu[6],native_adreno_dpu[12]);
             }
           } }
-        // GPU->compositor handoff: draw into the frame the display is about
-        // to copy/scan, before any presentation. The helper rejects a
-        // non-64-byte pitch and fails closed without touching the display path.
-        { static unsigned logs=0;
-          const int prc=cheeseburger_gpu_paint_surface(memory,sourceStride,width,height,
-              native_legacy_surface_format(surface));
-          if(logs<6){++logs;
-            IOLog("CB DISP surface paint rc=%d stride=%llu w=%u h=%u fmt=%x\n",prc,
-                (unsigned long long)sourceStride,width,height,native_legacy_surface_format(surface));
+        // Optional diagnostic GPU->compositor marker hook (opt-in via cheeseburger-gpu-paint=1).
+        { static int paintOn=-1;
+          if(paintOn<0){unsigned v=0;PE_parse_boot_argn("cheeseburger-gpu-paint",&v,sizeof v);paintOn=(v==1);}
+          if(paintOn){
+            static unsigned logs=0;
+            const int prc=cheeseburger_gpu_paint_surface(memory,sourceStride,width,height,
+                native_legacy_surface_format(surface));
+            if(logs<6){++logs;
+              IOLog("CB DISP surface paint rc=%d stride=%llu w=%u h=%u fmt=%x\n",prc,
+                  (unsigned long long)sourceStride,width,height,native_legacy_surface_format(surface));
+            }
           } }
         uint32_t sourceWidth=0,sourceHeight=0;
         if(!p21_scale_geometry(reinterpret_cast<const unsigned char *>(request),width,height,&sourceWidth,&sourceHeight)) {
@@ -464,12 +501,17 @@ public:
             }
             uint64_t rowNeed=(uint64_t)width*4;
             if(!scaleRow){scaleRow=(unsigned char *)IOMallocAligned((vm_size_t)rowNeed,16);if(scaleRow)scaleRowBytes=rowNeed;}
-            IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly);
+            IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
             if(!scaleRow || scaleRowBytes<rowNeed || !source || !source->getVirtualAddress() || source->getLength()<allocation) {
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
             }
             if(!native_legacy_prepare_scanout()){OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            flippath::ensureGop();
             uint64_t begin;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(begin));
+            const uint64_t activeSrc=(uint64_t)sourceHeight*sourceStride;
+            const unsigned flushSrcLen=(unsigned)(activeSrc<source->getLength()?activeSrc:source->getLength());
+            flush_dcache((vm_offset_t)source->getVirtualAddress(),flushSrcLen,FALSE);
+            __asm__ volatile("dsb sy" ::: "memory");
             bool copied=p21_scale_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,sourceWidth,sourceHeight,width,height,scaleRow,scaleRowBytes);
@@ -492,8 +534,9 @@ public:
             if(flipOn<0){unsigned v=0;PE_parse_boot_argn("cheeseburger-fb-flip",&v,sizeof v);flipOn=(v==1);}
             if(flipOn && !gpuBypass && flippath::present(memory,sourceStride,width,height,(uint32_t)video.v_baseAddr)) {
                 if(&cb_disp[0])++cb_disp[126];
-                transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,length);finishTransfer(request);return;
+                shadowValid=false;transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,length);finishTransfer(request);return;
             }
+            flippath::ensureGop();
             if(flipOn && &cb_disp[0])++cb_disp[127];
         }
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
@@ -510,10 +553,12 @@ public:
             }
             return;
         }
-        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly);
+        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
+        flush_dcache((vm_offset_t)source->getVirtualAddress(),(unsigned)source->getLength(),FALSE);
+        __asm__ volatile("dsb sy" ::: "memory");
         if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
             source->getLength(),sourceStride,width,height)) {
@@ -562,6 +607,12 @@ public:
         __asm__ volatile("dsb sy" ::: "memory");
         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
         OSSafeReleaseNULL(source);transferred=true;
+        static uint32_t stepKickDone=0;
+        if(!__atomic_exchange_n(&stepKickDone,1,__ATOMIC_ACQ_REL)) {
+            if(&p8_fb_checkpoint_square)p8_fb_checkpoint_square(4,0xffffffffU);
+            if(&p8_fb_ui_takeover)p8_fb_ui_takeover();
+            if(&cheeseburger_bootlog_step)cheeseburger_bootlog_step("fb_kick_done");
+        }
         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
         finishTransfer(request);
     }
@@ -623,7 +674,7 @@ public:
         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
-            reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+2624,sizeof(surfaces));surface=surfaces[0];
+            reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kReqSurfacesOff,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             if(surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&
                native_legacy_single_layer_state(word(792),word(796),word(800))) {
@@ -654,7 +705,7 @@ public:
         }
         if(!accepted && reason==2 && !surface && enabled==1) {
             // No surface in any slot and every updated layer disabled over black: present a blank screen.
-            OSObject *none[4]={};memcpy(none,bytes+2624,sizeof(none));
+            OSObject *none[4]={};memcpy(none,bytes+kReqSurfacesOff,sizeof(none));
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             bool options=true;for(unsigned offset=804;offset<=812;offset+=4)options=options && word(offset)==0;
             if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&
@@ -663,6 +714,11 @@ public:
             }
         }
         if(accepted)addValidated(request);else removeValidated(request);
+        static uint32_t stepValLogged=0;
+        if(&cheeseburger_bootlog_step && !__atomic_exchange_n(&stepValLogged,1,__ATOMIC_ACQ_REL)) {
+            char tag[48];snprintf(tag,sizeof tag,"fb_val_%u_r%u",accepted?1u:0u,reason);
+            cheeseburger_bootlog_step(tag);
+        }
         p21_swap_debug_observed(accepted,reason,this,request);
         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
     }
@@ -680,10 +736,17 @@ public:
     }
     // Selector 74 enumerates optional frame-info trace keys, not display
     // modes. This backend implements no trace-key subscription contract.
+#ifdef UNIXNU_OS_IOS16
+    IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key) override {
+        if(!count || !key)return kIOReturnBadArgument;
+        *count=0;bzero(key,64);return kIOReturnUnsupported;
+    }
+#else
     IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {
         if(!count || !key || !mask)return kIOReturnBadArgument;
         *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
     }
+#endif
     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
         native_legacy_client_enter(task,type);
         IOReturn status=IOMobileFramebufferLegacy::newUserClient(task,security,type,client);
@@ -698,8 +761,8 @@ public:
            !video.v_width || !video.v_height || video.v_depth!=32 || video.v_rotate ||
            video.v_width>16384 || video.v_height>16384 || video.v_rowBytes<video.v_width*4 ||
            video.v_rowBytes>UINT64_MAX/video.v_height)return false;
-        // ARM64 write-combine maps to Normal Inner/Outer Non-Cacheable, not Device.
-        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapDefaultCache);
+        // Map the DRAM GOP scanout buffer cacheable (WBWA) and clean dcache once per frame.
+        IOMemoryMap *mapping=provider->mapDeviceMemoryWithIndex(0,kIOMapCopybackCache);
         if(!mapping)return false;
         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                    mapping->getLength()==video.v_rowBytes*video.v_height;
@@ -715,6 +778,15 @@ public:
         OSSafeReleaseNULL(mapping);return valid;
     }
 #define LEAF(n) __attribute__((noreturn,noinline)) void opaque##n() override { native_legacy_backend_guard(n,this,__builtin_return_address(0)); }
+#ifdef UNIXNU_OS_IOS16
+    LEAF(211)
+    LEAF(242)
+    LEAF(243)
+    LEAF(292)
+    LEAF(293)
+    LEAF(322)
+    LEAF(329)
+#else
     LEAF(211)
     LEAF(245)
     LEAF(246)
@@ -722,6 +794,7 @@ public:
     LEAF(307)
     LEAF(338)
     LEAF(345)
+#endif
 #undef LEAF
 };
 OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)

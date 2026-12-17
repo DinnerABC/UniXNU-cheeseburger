@@ -10,3 +10,5 @@
 0009-cheeseburger-addon-install-mount-switches.patch
 0010-cheeseburger-launchd-cache-overlay.patch
 0011-cheeseburger-addon-after-data-mount.patch
+0012-window-memory-excluded-ranges.patch
+0013-memwired-booter-size-accounting.patch

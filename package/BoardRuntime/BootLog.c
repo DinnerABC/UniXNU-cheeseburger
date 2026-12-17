@@ -1152,6 +1152,8 @@ static void writer(void *arg, wait_result_t result) {
   h.msg_first = LogMsgFirst; h.msg_blocks = LogMsgBlocks; h.slot_first = LogSlotFirst; h.slot_blocks = LogSlotBlocks; h.slot_count = slot_count;
   h.gpt_open = h.gpt_last = &native_ufs_store_gpt_check ? native_ufs_store_gpt_check() : 0xff;
   strlcpy(h.tag,"cheeseburger-P21",sizeof h.tag);
+  extern void p8_fb_checkpoint_square(unsigned int, uint32_t) __attribute__((weak_import));
+  if (&p8_fb_checkpoint_square) p8_fb_checkpoint_square(2, 0xff00ffffU);
   uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
   const uint64_t start = log_ticks();
   boot_log_ticks_start = start; boot_log_freq = f;

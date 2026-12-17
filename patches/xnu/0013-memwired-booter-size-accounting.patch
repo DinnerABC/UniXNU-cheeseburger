@@ -1,0 +1,27 @@
+The booter memory of mach_memory_info is zero when the loader's memSizeActual holds the usable bytes of the span.
+
+Ported from upstream UniXNU (xnu-12377) to xnu-10063 for OnePlus 5 (cheeseburger).
+
+With /chosen/darwinboot-memory-excluded (0012-window-memory-excluded-ranges.patch), the loader passes the
+usable bytes of the span in memSizeActual, which is smaller than memSize. Without this guard,
+ml_get_booter_memory_size() underflows and wraps to a huge value in mach_memory_info.
+
+diff --git a/osfmk/arm/machine_routines_common.c b/osfmk/arm/machine_routines_common.c
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1178,6 +1178,15 @@ ml_get_booter_memory_size(void)
+ 		size  = (size + roundsize - 1) & ~(roundsize - 1);
+ 	}
+ 
++	/*
++	 * The booter's memory is what DRAM has beyond the kernel's span. A loader that hands the kernel one span
++	 * with ranges it must not use (/chosen/darwinboot-memory-excluded) puts the usable bytes of the span in
++	 * memSizeActual, which is then smaller than memSize: the booter keeps nothing of the span, and the
++	 * difference would wrap and be subtracted from the wired total of mach_memory_info (zprint).
++	 */
++	if (BootArgs->memSizeActual != 0 && size < BootArgs->memSize) {
++		return 0;
++	}
+ 	size -= BootArgs->memSize;
+ 
+ 	return size;

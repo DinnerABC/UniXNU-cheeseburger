@@ -162,12 +162,16 @@ static void monitor(void *arg, wait_result_t result) {
             snprintf(b,sizeof(b),"I2C ok/err=%llu/%llu range=%llux%llu poll/irq=%llu/%llu",cb_touch[1],cb_touch[2],cb_touch[8],cb_touch[9],cb_touch[11],cb_touch[10]);stage(34,b);
         }
 
-        unsigned generation=__atomic_load_n(&p21_scanout_generation,__ATOMIC_ACQUIRE);
-        if(generation!=rendered_generation){memset(render_valid,0,sizeof(render_valid));rendered_generation=generation;}
-        for (unsigned row = 0; row < 35; ++row) {
-            if (__atomic_load_n(&p20_scanout_state, __ATOMIC_ACQUIRE) ||
-                p20_scanout_owned()) break;
-            line(row, pending_rows[row]);
+        unsigned banner = 0;
+        PE_parse_boot_argn("cheeseburger-banner", &banner, sizeof(banner));
+        if (banner == 1) {
+            unsigned generation=__atomic_load_n(&p21_scanout_generation,__ATOMIC_ACQUIRE);
+            if(generation!=rendered_generation){memset(render_valid,0,sizeof(render_valid));rendered_generation=generation;}
+            for (unsigned row = 0; row < 35; ++row) {
+                if (__atomic_load_n(&p20_scanout_state, __ATOMIC_ACQUIRE) ||
+                    p20_scanout_owned()) break;
+                line(row, pending_rows[row]);
+            }
         }
         pause_worker((event_t)&p20_observer[0]);
     }

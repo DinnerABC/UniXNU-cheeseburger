@@ -1,0 +1,14 @@
+.globl __ZN9ApplePMGR10gMetaClassE
+.set __ZN9ApplePMGR10gMetaClassE, 0xfffffff006a0b410
+.globl __ZN9ApplePMGRC2EPK11OSMetaClass
+.set __ZN9ApplePMGRC2EPK11OSMetaClass, 0xfffffff00465703c
+.globl __ZN9ApplePMGRD2Ev
+.set __ZN9ApplePMGRD2Ev, 0xfffffff004657164
+.globl __ZTV9ApplePMGR
+.set __ZTV9ApplePMGR, 0xfffffff005c9fae8
+.globl _sheng_original_pmgr_nub_create
+.set _sheng_original_pmgr_nub_create, 0xfffffff0046832d4
+.globl _sheng_original_pmgr_nub_read
+.set _sheng_original_pmgr_nub_read, 0xfffffff004685734
+.globl _sheng_original_pmgr_nub_write
+.set _sheng_original_pmgr_nub_write, 0xfffffff004683dbc

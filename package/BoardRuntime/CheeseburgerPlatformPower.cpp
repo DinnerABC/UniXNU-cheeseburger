@@ -19,8 +19,13 @@ void sheng_original_pmgr_nub_write(IOService *, uint64_t);
 volatile uint64_t p11_pmgr_reads=0, p11_pmgr_writes=0;
 void (*arm64_platform_sleep_hook)(boolean_t) = nullptr;
 }
+extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
 static bool ready=false, classReady=false;
 __attribute__((noreturn)) static void unavailable(unsigned slot) {
+ if(&cheeseburger_bootlog_step) {
+  char tag[48];snprintf(tag,sizeof tag,"pmgr_slot_%u",slot);
+  cheeseburger_bootlog_step(tag);
+ }
  panic("CheeseburgerPlatformPower: Qualcomm hardware operation %u unsupported",slot);
 }
 class CheeseburgerPlatformPower : public ApplePMGR {
@@ -135,7 +140,11 @@ extern "C" void cheeseburger_pmgr_startup(void) {
  if(ready)return;
  if(OSKextLoadKextWithIdentifier("com.apple.driver.ApplePMGR"))panic("P11 PMGR: original dependency not loaded");
  auto parent=lookup("ApplePMGR");
+#ifdef UNIXNU_OS_IOS16
+ if(!parent||parent!=&ApplePMGR::gMetaClass||parent->getClassSize()!=0x36968)panic("P11 PMGR: original base ABI mismatch");
+#else
  if(!parent||parent!=&ApplePMGR::gMetaClass||parent->getClassSize()!=0x4b8a8)panic("P11 PMGR: original base ABI mismatch");
+#endif
  if(!classReady){
   void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
   if(!handle)panic("P11 PMGR: preModLoad failed");
