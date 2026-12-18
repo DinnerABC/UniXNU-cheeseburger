@@ -18,6 +18,7 @@
 #include <string.h>
 #include "QcomPAS.h"
 #include "CheeseburgerModem.h"
+#include "CheeseburgerTqftp.h"
 #include "CheeseburgerWifiBdwlan.h"
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
@@ -644,7 +645,10 @@ static void drainPendingIrqs() {
     if (mask) nw_wifi_irq_pending(mask);
 }
 
+static CbTqftp::Server gTqftp;
+
 static void glinkRxBridge(const void *pkt, size_t len) {
+    if (gTqftp.interceptRx(pkt, len)) return;
     nw_qrtr_glink_rx(pkt, len);
 }
 
@@ -733,9 +737,10 @@ static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
              gCeIrqCount, gNetStarted ? 1u : 0u,
              ms.mba_status, ms.segs_loaded);
     snprintf(cheeseburger_wifi_qrtr, sizeof(cheeseburger_wifi_qrtr),
-             "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u",
+             "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u tftp=%u/%u/%u",
              nw_qrtr_diag[0], nw_qrtr_diag[1], nw_qrtr_diag[2], nw_qrtr_diag[3],
-             nw_qrtr_diag[4], nw_qrtr_diag[5], nw_qrtr_diag[6], nw_qrtr_diag[7]);
+             nw_qrtr_diag[4], nw_qrtr_diag[5], nw_qrtr_diag[6], nw_qrtr_diag[7],
+             gTqftp.rrqCnt, gTqftp.doneCnt, gTqftp.errCnt);
 }
 
 static inline void wifiStep(const char *tag) {
@@ -876,6 +881,12 @@ static void wifiWorkerThread(void *, wait_result_t) {
         return;
     }
     wifiStep("wifi-ath10k-up");
+
+    // Publish in-kernel tqftpserv (QRTR service 4096) so MPSS loads image/wlanmdsp.mbn
+    // and advertises WLFW QMI service (0x45) to ath10k.
+    gTqftp.glinkTx = cb_modem_glink_tx;
+    gTqftp.logf = wifiLogfImpl;
+    gTqftp.publish();
 
     // Stage 6: Steady-state worker loop (pumps GLINK + CE IRQs + ath10k/mac80211/cfg80211 + starts WifiNet)
     uint64_t lastDiagMs = 0;

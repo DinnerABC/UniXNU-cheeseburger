@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Minimal in-kernel Qualcomm QRTR TFTP server (tqftpserv, service 4096) for MSM8998 MPSS.
+// Serves firmware files (notably image/wlanmdsp.mbn, 3.2 MiB) from UFS LUN 4 "modem" FAT16
+// over the live APSS<->MPSS SMEM GLINK "IPCRTR" channel so MPSS boots WCN3990 WLAN User PD
+// and advertises WLFW QMI service (0x45).
+#pragma once
+#include <IOKit/IOLib.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include "CheeseburgerModemFat.h"
+
+namespace CbTqftp {
+
+constexpr uint32_t kLocalNode     = 1u;
+constexpr uint32_t kModemNode     = 0u;
+constexpr uint32_t kQrtrPortCtrl  = 0xfffffffeu;
+constexpr uint32_t kTqftpService  = 4096u; // 0x1000
+constexpr uint32_t kTqftpPort     = 0x5000u;
+constexpr uint32_t kTqftpXferPort = 0x5001u;
+
+constexpr uint32_t kQrtrTypeData      = 1u;
+constexpr uint32_t kQrtrTypeNewServer = 4u;
+constexpr uint32_t kQrtrTypeResumeTx  = 6u;
+
+struct Server {
+    int (*glinkTx)(const void *pkt, size_t len) = nullptr;
+    void (*logf)(int lvl, const char *fmt, ...) = nullptr;
+
+    CbModemFat::Reader *fat = nullptr;
+    bool fatMounted = false;
+    bool published = false;
+
+    // Active single-session TFTP read state (Qualcomm MPSS loads one file at a time)
+    uint8_t *fileBuf = nullptr;
+    size_t fileSz = 0;
+    uint32_t peerNode = 0;
+    uint32_t peerPort = 0;
+    uint32_t blkSize = 512;
+    uint16_t curBlock = 0;
+    bool active = false;
+    char curName[64] = {};
+
+    // Telemetry counters
+    uint32_t rrqCnt = 0;
+    uint32_t doneCnt = 0;
+    uint32_t errCnt = 0;
+
+    static inline uint16_t rd16le(const uint8_t *p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+    static inline uint32_t rd32le(const uint8_t *p) {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    }
+    static inline uint16_t rd16be(const uint8_t *p) { return (uint16_t(p[0]) << 8) | uint16_t(p[1]); }
+    static inline void put32le(uint8_t *p, uint32_t v) {
+        p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24);
+    }
+    static inline void put16be(uint8_t *p, uint16_t v) { p[0] = uint8_t(v >> 8); p[1] = uint8_t(v); }
+
+    bool sendQrtrV1(uint32_t type, uint32_t sn, uint32_t sp, uint32_t dn, uint32_t dp,
+                    const void *payload, size_t len) {
+        if (!glinkTx) return false;
+        size_t padded = (len + 3u) & ~size_t(3u);
+        size_t total = 32u + padded;
+        uint8_t *buf = static_cast<uint8_t *>(IOMalloc(total));
+        if (!buf) return false;
+        memset(buf, 0, total);
+        put32le(buf + 0, 1u); // QRTR_PROTO_VER_1
+        put32le(buf + 4, type);
+        put32le(buf + 8, sn);
+        put32le(buf + 12, sp);
+        put32le(buf + 16, 0u); // confirm_rx
+        put32le(buf + 20, uint32_t(len));
+        put32le(buf + 24, dn);
+        put32le(buf + 28, dp);
+        if (payload && len) memcpy(buf + 32, payload, len);
+        int rc = glinkTx(buf, total);
+        IOFree(buf, total);
+        return rc == 0;
+    }
+
+    void publish() {
+        if (published || !glinkTx) return;
+        published = true;
+        // Announce tqftpserv (service=4096, instance=1 & 0) to Modem control port
+        const uint32_t insts[2] = { 1u, 0u };
+        for (int i = 0; i < 2; i++) {
+            uint32_t inst = insts[i];
+            uint8_t ctrl[20] = {};
+            put32le(ctrl + 0, kQrtrTypeNewServer);
+            put32le(ctrl + 4, kTqftpService);
+            put32le(ctrl + 8, inst);
+            put32le(ctrl + 12, kLocalNode);
+            put32le(ctrl + 16, kTqftpPort);
+            sendQrtrV1(kQrtrTypeNewServer, kLocalNode, kQrtrPortCtrl,
+                       kModemNode, kQrtrPortCtrl, ctrl, sizeof(ctrl));
+        }
+        if (logf) logf(6, "tqftp: published svc=4096 port=0x%x to modem", kTqftpPort);
+    }
+
+    void closeTransfer() {
+        if (fileBuf) {
+            IOFree(fileBuf, fileSz);
+            fileBuf = nullptr;
+        }
+        fileSz = 0;
+        active = false;
+        curBlock = 0;
+    }
+
+    void sendError(uint32_t dn, uint32_t dp, uint32_t sp, uint16_t code, const char *msg) {
+        uint8_t pkt[96] = {};
+        put16be(pkt + 0, 5u); // TFTP ERROR
+        put16be(pkt + 2, code);
+        size_t mlen = msg ? strlen(msg) : 0;
+        if (mlen > sizeof(pkt) - 5) mlen = sizeof(pkt) - 5;
+        if (mlen) memcpy(pkt + 4, msg, mlen);
+        pkt[4 + mlen] = 0;
+        sendQrtrV1(kQrtrTypeData, kLocalNode, sp, dn, dp, pkt, 5u + mlen);
+        errCnt++;
+    }
+
+    void sendDataBlock(uint16_t blk) {
+        if (!active || !fileBuf) return;
+        size_t off = size_t(blk - 1u) * blkSize;
+        size_t rem = (off < fileSz) ? (fileSz - off) : 0;
+        size_t chunk = rem > blkSize ? blkSize : rem;
+        size_t pktLen = 4u + chunk;
+        uint8_t *pkt = static_cast<uint8_t *>(IOMalloc(pktLen));
+        if (!pkt) return;
+        put16be(pkt + 0, 3u); // TFTP DATA
+        put16be(pkt + 2, blk);
+        if (chunk) memcpy(pkt + 4, fileBuf + off, chunk);
+        curBlock = blk;
+        sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, peerNode, peerPort, pkt, pktLen);
+        IOFree(pkt, pktLen);
+    }
+
+    bool ensureFat() {
+        if (fatMounted) return true;
+        if (!fat) {
+            fat = static_cast<CbModemFat::Reader *>(IOMalloc(sizeof(CbModemFat::Reader)));
+            if (!fat) return false;
+            memset(fat, 0, sizeof(CbModemFat::Reader));
+        }
+        fatMounted = fat->mount(4);
+        return fatMounted;
+    }
+
+    static bool eqNoCase(const char *a, const char *b) {
+        while (*a && *b) {
+            char ca = (*a >= 'A' && *a <= 'Z') ? char(*a + 32) : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? char(*b + 32) : *b;
+            if (ca != cb) return false;
+            ++a; ++b;
+        }
+        return *a == 0 && *b == 0;
+    }
+
+    static uint32_t parseU32(const char *s) {
+        uint32_t v = 0;
+        while (*s >= '0' && *s <= '9') { v = v * 10u + uint32_t(*s - '0'); ++s; }
+        return v;
+    }
+
+    void handleRrq(uint32_t sn, uint32_t sp, const uint8_t *pl, size_t len) {
+        rrqCnt++;
+        // Parse filename\0mode\0[opt\0val\0...]
+        size_t pos = 2;
+        if (pos >= len) { sendError(sn, sp, kTqftpPort, 4, "bad rrq"); return; }
+        const char *path = reinterpret_cast<const char *>(pl + pos);
+        size_t plen = strnlen(path, len - pos);
+        pos += plen + 1;
+        if (pos >= len) { sendError(sn, sp, kTqftpPort, 4, "no mode"); return; }
+        const char *mode = reinterpret_cast<const char *>(pl + pos);
+        pos += strnlen(mode, len - pos) + 1;
+
+        // Parse optional RFC 2347 options
+        uint32_t reqBlk = 512;
+        bool wantBlk = false, wantTsize = false, wantWsize = false;
+        while (pos < len) {
+            const char *opt = reinterpret_cast<const char *>(pl + pos);
+            size_t olen = strnlen(opt, len - pos);
+            pos += olen + 1;
+            if (!olen || pos >= len) break;
+            const char *val = reinterpret_cast<const char *>(pl + pos);
+            size_t vlen = strnlen(val, len - pos);
+            pos += vlen + 1;
+            if (eqNoCase(opt, "blksize")) {
+                uint32_t b = parseU32(val);
+                if (b >= 64) { reqBlk = b > 4096u ? 4096u : b; wantBlk = true; }
+            } else if (eqNoCase(opt, "tsize")) {
+                wantTsize = true;
+            } else if (eqNoCase(opt, "wsize")) {
+                wantWsize = true;
+            }
+        }
+
+        // Extract basename (e.g. "/readonly/firmware/image/wlanmdsp.mbn" -> "wlanmdsp.mbn")
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        if (logf) logf(6, "tqftp: RRQ '%s' (base='%s') blk=%u from %u:%x", path, base, reqBlk, sn, sp);
+
+        // Serve from UFS LUN 4 modem FAT16 image/<base>
+        closeTransfer();
+        if (!ensureFat()) {
+            sendError(sn, sp, kTqftpPort, 1, "fat not ready");
+            return;
+        }
+        // First query file size (read up to 8 MiB max)
+        constexpr size_t kMaxFile = 8u * 1024u * 1024u;
+        uint8_t *tmp = static_cast<uint8_t *>(IOMalloc(kMaxFile));
+        if (!tmp) { sendError(sn, sp, kTqftpPort, 3, "oom"); return; }
+        size_t got = 0;
+        bool ok = fat->readFile("image", base, tmp, kMaxFile, &got);
+        if (!ok || !got) {
+            IOFree(tmp, kMaxFile);
+            if (logf) logf(4, "tqftp: not found image/%s", base);
+            sendError(sn, sp, kTqftpPort, 1, "File not found");
+            return;
+        }
+        // Shrink to exact file size
+        fileBuf = static_cast<uint8_t *>(IOMalloc(got));
+        if (!fileBuf) { IOFree(tmp, kMaxFile); sendError(sn, sp, kTqftpPort, 3, "oom"); return; }
+        memcpy(fileBuf, tmp, got);
+        IOFree(tmp, kMaxFile);
+        fileSz = got;
+        peerNode = sn;
+        peerPort = sp;
+        blkSize = reqBlk;
+        active = true;
+        snprintf(curName, sizeof(curName), "%s", base);
+        if (logf) logf(6, "tqftp: loaded image/%s (%zu B), blk=%u", base, got, blkSize);
+
+        if (wantBlk || wantTsize || wantWsize) {
+            uint8_t oack[128] = {};
+            put16be(oack + 0, 6u); // TFTP OACK
+            size_t o = 2;
+            auto addOpt = [&](const char *k, uint32_t v) {
+                char num[16];
+                snprintf(num, sizeof(num), "%u", v);
+                size_t kl = strlen(k) + 1, vl = strlen(num) + 1;
+                if (o + kl + vl <= sizeof(oack)) {
+                    memcpy(oack + o, k, kl); o += kl;
+                    memcpy(oack + o, num, vl); o += vl;
+                }
+            };
+            if (wantBlk) addOpt("blksize", blkSize);
+            if (wantTsize) addOpt("tsize", uint32_t(fileSz));
+            if (wantWsize) addOpt("wsize", 1u);
+            curBlock = 0;
+            sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, oack, o);
+        } else {
+            sendDataBlock(1u);
+        }
+    }
+
+    // Returns true if this QRTR packet was handled by tqftpserv (do not forward to nw_qrtr_rx)
+    bool interceptRx(const void *pkt, size_t len) {
+        const uint8_t *b = static_cast<const uint8_t *>(pkt);
+        if (!b || len < 16) return false;
+        uint32_t ver = b[0], type = 0, sn = 0, sp = 0, dn = 0, dp = 0, psz = 0, confirm = 0;
+        size_t hl = 0;
+        if (ver == 1 && len >= 32) {
+            hl = 32;
+            type = rd32le(b + 4); sn = rd32le(b + 8); sp = rd32le(b + 12);
+            confirm = rd32le(b + 16); psz = rd32le(b + 20);
+            dn = rd32le(b + 24); dp = rd32le(b + 28);
+        } else if (ver == 3 && len >= 16) {
+            hl = 16 + b[3];
+            type = b[1]; confirm = b[2] & 1u; psz = rd32le(b + 4);
+            sn = rd16le(b + 8); sp = rd16le(b + 10);
+            dn = rd16le(b + 12); dp = rd16le(b + 14);
+        } else {
+            return false;
+        }
+        if (type != kQrtrTypeData || (dp != kTqftpPort && dp != kTqftpXferPort))
+            return false;
+        if (hl + psz > len || psz < 2)
+            return true;
+
+        if (confirm) {
+            uint8_t r[20] = {};
+            put32le(r + 0, kQrtrTypeResumeTx);
+            put32le(r + 4, dn);
+            put32le(r + 8, dp);
+            sendQrtrV1(kQrtrTypeResumeTx, dn, dp, sn, sp, r, sizeof(r));
+        }
+
+        const uint8_t *pl = b + hl;
+        uint16_t op = rd16be(pl);
+        if (op == 1u) { // RRQ
+            handleRrq(sn, sp, pl, psz);
+        } else if (op == 2u) { // WRQ (unsupported on read-only modem FAT)
+            if (logf) logf(6, "tqftp: WRQ refused from %u:%x", sn, sp);
+            sendError(sn, sp, dp, 2, "Read-only");
+        } else if (op == 4u && psz >= 4) { // ACK
+            uint16_t ackBlk = rd16be(pl + 2);
+            if (active && sn == peerNode && sp == peerPort) {
+                size_t sentBytes = size_t(ackBlk) * blkSize;
+                if (ackBlk > 0 && sentBytes >= fileSz &&
+                    ((fileSz % blkSize) != 0 || sentBytes > fileSz)) {
+                    doneCnt++;
+                    if (logf) logf(6, "tqftp: DONE %s (%zu B, %u blks)", curName, fileSz, ackBlk);
+                    closeTransfer();
+                } else {
+                    sendDataBlock(uint16_t(ackBlk + 1u));
+                }
+            }
+        } else if (op == 5u) { // ERROR
+            if (logf) logf(4, "tqftp: peer ERROR from %u:%x", sn, sp);
+            closeTransfer();
+        }
+        return true;
+    }
+};
+
+} // namespace CbTqftp
