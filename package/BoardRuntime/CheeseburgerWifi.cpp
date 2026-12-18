@@ -656,6 +656,7 @@ static int platFwGet(const char *name, const uint8_t **data, size_t *size) {
     const char *base = strrchr(name, '/');
     base = base ? base + 1 : name;
     if (strcmp(base, "firmware-5.bin") == 0) {
+        if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-fw5");
         *data = kWcn3990Fw5Meta;
         *size = sizeof(kWcn3990Fw5Meta);
         return 0;
@@ -729,7 +730,16 @@ static void ceIrqHandler(void *ctx) {
 
 static void drainPendingIrqs() {
     uint32_t mask = __atomic_exchange_n(&gPendingCeMask, 0u, __ATOMIC_ACQ_REL);
-    if (mask) nw_wifi_irq_pending(mask);
+    if (mask) {
+        static bool sFirstCe = false;
+        if (!sFirstCe && &cheeseburger_bootlog_step) {
+            sFirstCe = true;
+            char tag[32];
+            snprintf(tag, sizeof(tag), "wifi-ce-%x", mask);
+            cheeseburger_bootlog_step(tag);
+        }
+        nw_wifi_irq_pending(mask);
+    }
 }
 
 static CbTqftp::Server gTqftp;
@@ -755,6 +765,13 @@ static void traceWlfwQmi(const char *dir, const uint8_t *b, size_t len) {
     }
     if (dir && dir[0] == 'r' && qt == 2u && mid == 0x22u && res == 0u) {
         __atomic_store_n(&gWcnMmioActive, true, __ATOMIC_RELEASE);
+    }
+    if (mid == 0x21u || mid == 0x22u || mid == 0x23u || qt == 4u) {
+        if (&cheeseburger_bootlog_step) {
+            char tag[32];
+            snprintf(tag, sizeof(tag), "wl-%s-%x-q%u-r%u", dir ? dir : "?", mid, qt, res == 0xffffu ? 9u : res);
+            cheeseburger_bootlog_step(tag);
+        }
     }
     wifiLogfImpl(6, "wlfw-%s: qt=%u mid=0x%x txn=%u len=%u res=%u err=%u", dir, qt, mid, txn, tl, res, err);
 }
@@ -827,6 +844,13 @@ static void platSleepMs(unsigned int ms) {
 
 static void platLog(int level, const char *line) {
     IOLog("ATH10K[%d]: %s\n", level, line ? line : "");
+    static uint32_t sErrSteps = 0;
+    if (level <= 3 && line && sErrSteps < 4 && !strstr(line, "smem image") && &cheeseburger_bootlog_step) {
+        sErrSteps++;
+        char tag[36];
+        snprintf(tag, sizeof(tag), "a10e:%.28s", line);
+        cheeseburger_bootlog_step(tag);
+    }
 }
 
 static void platHalt() {
@@ -1070,7 +1094,9 @@ static void wifiWorkerThread(void *, wait_result_t) {
             const uint8_t *mac = (st.mac[0] | st.mac[1] | st.mac[2] | st.mac[3] | st.mac[4] | st.mac[5])
                 ? st.mac : gBoardMac;
             gNetStarted = true;
+            wifiStep("wifi-net-start");
             sheng_wifi_net_start(mac);
+            wifiStep("wifi-net-ok");
             wifiLogfImpl(6, "WifiNet started en0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
                          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         }
