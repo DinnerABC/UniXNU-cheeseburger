@@ -19,6 +19,7 @@
 #include "QcomPAS.h"
 #include "CheeseburgerModem.h"
 #include "CheeseburgerTqftp.h"
+#include "CheeseburgerRmtfs.h"
 #include "CheeseburgerWifiBdwlan.h"
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
@@ -646,8 +647,10 @@ static void drainPendingIrqs() {
 }
 
 static CbTqftp::Server gTqftp;
+static CbRmtfs::Server gRmtfs;
 
 static void glinkRxBridge(const void *pkt, size_t len) {
+    if (gRmtfs.interceptRx(pkt, len)) return;
     if (gTqftp.interceptRx(pkt, len)) return;
     nw_qrtr_glink_rx(pkt, len);
 }
@@ -737,10 +740,11 @@ static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
              gCeIrqCount, gNetStarted ? 1u : 0u,
              ms.mba_status, ms.segs_loaded);
     snprintf(cheeseburger_wifi_qrtr, sizeof(cheeseburger_wifi_qrtr),
-             "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u tftp=%u/%u/%u/%u",
+             "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u tftp=%u/%u/%u rmt=%u/%u/%u",
              nw_qrtr_diag[0], nw_qrtr_diag[1], nw_qrtr_diag[2], nw_qrtr_diag[3],
              nw_qrtr_diag[4], nw_qrtr_diag[5], nw_qrtr_diag[6], nw_qrtr_diag[7],
-             gTqftp.pubCnt, gTqftp.rrqCnt, gTqftp.doneCnt, gTqftp.errCnt);
+             gTqftp.rrqCnt, gTqftp.doneCnt, gTqftp.errCnt,
+             gRmtfs.openCnt, gRmtfs.allocCnt, gRmtfs.iovecCnt);
 }
 
 static inline void wifiStep(const char *tag) {
@@ -882,8 +886,13 @@ static void wifiWorkerThread(void *, wait_result_t) {
     }
     wifiStep("wifi-ath10k-up");
 
-    // Publish in-kernel tqftpserv (QRTR service 4096) so MPSS loads image/wlanmdsp.mbn
-    // and advertises WLFW QMI service (0x45) to ath10k.
+    // Publish in-kernel rmtfs (QRTR service 14) and tqftpserv (QRTR service 4096)
+    // so MPSS mounts EFS (modemst1/2/fsg/fsc), loads image/wlanmdsp.mbn, and advertises WLFW (0x45).
+    gRmtfs.glinkTx = cb_modem_glink_tx;
+    gRmtfs.scmAssign = scmAssignMemImpl;
+    gRmtfs.logf = wifiLogfImpl;
+    gRmtfs.publish();
+
     gTqftp.glinkTx = cb_modem_glink_tx;
     gTqftp.logf = wifiLogfImpl;
     gTqftp.publish();
