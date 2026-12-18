@@ -845,7 +845,7 @@ static void platSleepMs(unsigned int ms) {
 static void platLog(int level, const char *line) {
     IOLog("ATH10K[%d]: %s\n", level, line ? line : "");
     static uint32_t sErrSteps = 0;
-    if (level <= 3 && line && sErrSteps < 4 && !strstr(line, "smem image") && &cheeseburger_bootlog_step) {
+    if (level <= 3 && line && sErrSteps < 4 && strncmp(line, "smem image", 10) != 0 && &cheeseburger_bootlog_step) {
         sErrSteps++;
         char tag[36];
         snprintf(tag, sizeof(tag), "a10e:%.28s", line);
