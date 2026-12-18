@@ -1,0 +1,23 @@
+#ifndef _ATH10K_SHIM_TRACE_H
+#define _ATH10K_SHIM_TRACE_H
+#define trace_ath10k_htt_pktlog(...) do {} while (0)
+#define trace_ath10k_htt_rx_desc(...) do {} while (0)
+#define trace_ath10k_htt_stats(...) do {} while (0)
+#define trace_ath10k_htt_tx(...) do {} while (0)
+#define trace_ath10k_log_dbg(...) do {} while (0)
+#define trace_ath10k_log_dbg_dump(...) do {} while (0)
+#define trace_ath10k_log_dbg_enabled() (0)
+#define trace_ath10k_log_err(...) do {} while (0)
+#define trace_ath10k_log_info(...) do {} while (0)
+#define trace_ath10k_log_warn(...) do {} while (0)
+#define trace_ath10k_rx_hdr(...) do {} while (0)
+#define trace_ath10k_rx_payload(...) do {} while (0)
+#define trace_ath10k_tx_hdr(...) do {} while (0)
+#define trace_ath10k_tx_payload(...) do {} while (0)
+#define trace_ath10k_txrx_tx_unref(...) do {} while (0)
+#define trace_ath10k_wmi_cmd(...) do {} while (0)
+#define trace_ath10k_wmi_dbglog(...) do {} while (0)
+#define trace_ath10k_wmi_diag(...) do {} while (0)
+#define trace_ath10k_wmi_diag_container(...) do {} while (0)
+#define trace_ath10k_wmi_event(...) do {} while (0)
+#endif

@@ -68,6 +68,7 @@ class NativeUfs : public IOService {
  IOBufferMemoryDescriptor *dma=nullptr; IOLock *lock=nullptr;
  UInt8 *mem=nullptr; UInt64 phys=0; uintptr_t hc=0;
  UInt64 primaryLast=0;bool primary4k=false;
+ UInt64 lunLast[8]={};bool lun4k[8]={};
  bool logOpened=false,logFault=false,logCommandActive=false;
  bool storeOpened=false,storeFault=false,storeCommandActive=false;
  UInt64 storeFirst=0; UInt64 storeBlocks=0;
@@ -117,6 +118,8 @@ public:
  IOReturn storeSync();
  bool prepareRootWindows();
  IOReturn readRaw4k(UInt8,UInt64,UInt32,void*);
+ IOReturn readLun4k(UInt8,UInt64,UInt32,void*);
+ UInt64 lunLastBlock(UInt8 l) const { return (l < 8 && lun4k[l]) ? lunLast[l] : 0; }
  bool start(IOService*) override;
  void stop(IOService*) override;
  void free() override;
@@ -268,6 +271,7 @@ bool NativeUfs::start(IOService *provider){
   if(!p8BlockRange(0,1,last,size)||last==~UInt64(0)||(last+1)>~UInt64(0)/size)continue;
   capacities[capacityCount++]={lun,last,size};
   if(lun==0&&size==4096){primaryLast=last;primary4k=true;}
+  if(lun<8&&size==4096){lunLast[lun]=last;lun4k[lun]=true;}
  }
  IOLog("P11 UFS enumeration complete: usable=%u; publishing after exclusive command phase\n",capacityCount);
  if(primary4k)prepareRootWindows();
@@ -456,6 +460,25 @@ extern "C" int native_ufs_store_open(uint64_t blocks,uint64_t *first,const char 
  return gRootHost->storeOpen(blocks,first,why)?1:0;
 }
 extern "C" int native_ufs_store_read(uint64_t rel,uint32_t count,void *dst){return gRootHost&&gRootHost->storeRead(rel,count,dst)?1:0;}
+IOReturn NativeUfs::readLun4k(UInt8 lun,UInt64 lba,UInt32 count,void *out){
+ if(lun>=8||!lun4k[lun]||!out||!count||poisoned||!p8BlockRange(lba,count,lunLast[lun],4096))return kIOReturnBadArgument;
+ UInt8 *dst=static_cast<UInt8*>(out);
+ IOLockLock(lock);
+ IOReturn status=kIOReturnSuccess;
+ while(count){
+  UInt32 n=count>(kDataMax/4096)?(kDataMax/4096):count;
+  UInt8 cdb[16]={};if(!p11Read10(cdb,lba,n)){status=kIOReturnUnsupported;break;}
+  if(!command(lun,cdb,n*4096,dst)){status=kIOReturnIOError;break;}
+  dst+=UInt64(n)*4096;lba+=n;count-=n;
+ }
+ IOLockUnlock(lock);return status;
+}
+extern "C" int native_ufs_read_lun_4k(uint8_t lun,uint64_t lba,uint32_t blocks,void *out){
+ return (gRootHost&&gRootHost->readLun4k(lun,lba,blocks,out)==kIOReturnSuccess)?1:0;
+}
+extern "C" uint64_t native_ufs_lun_last_block(uint8_t lun){
+ return gRootHost?gRootHost->lunLastBlock(lun):0;
+}
 extern "C" int native_ufs_store_write(uint64_t rel,uint32_t count,const void *src){return gRootHost&&gRootHost->storeWrite(rel,count,src)==kIOReturnSuccess?1:0;}
 extern "C" int native_ufs_store_sync(void){return gRootHost&&gRootHost->storeSync()==kIOReturnSuccess?1:0;}
 extern "C" int native_ufs_log_open(uint64_t *first,uint64_t *blocks,const char **why){if(!gRootHost){*why="no root layout";return 0;}if(!gRootHost->logOpen(why))return 0;*first=CB_LOG_FIRST;*blocks=CB_LOG_BLOCKS;return 1;}

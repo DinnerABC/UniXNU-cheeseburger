@@ -171,6 +171,9 @@ def compile_unit(src, name=None, flags=(), late=False):
     cmd += [
         '-I', str(GEN),
         '-I', str(S),
+        '-I', str(R / 'drivers/Ath10kWifi/include'),
+        '-I', '/Volumes/Data/sheng-unixnu/UniXNU-sheng/drivers/Ath12kWifi/include',
+        '-I', '/Volumes/Data/sheng-unixnu/UniXNU-sheng/drivers/Ath12kWifi/src',
         '-I', str(S / 'sheng/Adreno740'),
         '-I', str(S / 'sheng/kits/ArmSmmu4K'),
         '-I', str(S / 'sheng/kits/AdrenoPM4'),
@@ -210,7 +213,7 @@ cpp = [
     'RamLateRegistration', 'MediaInventory', 'DataActivation', 'RootAuth', 'CacheAuth',
     'NativeLegacyDisplay', 'NativeGOPPresenter', 'LegacyDisplayProbe', 'HidInputProbe',
     'NativeHidInput', 'CheeseburgerButtons', 'CheeseburgerTouch', 'BoardBootArgs',
-    'CheeseburgerUsb', 'CheeseburgerDispProbe', 'CheeseburgerGpuProbe', 'CheeseburgerGpuSmmu',
+    'CheeseburgerUsb', 'CheeseburgerModem', 'CheeseburgerWifi', 'WifiNet', 'CheeseburgerDispProbe', 'CheeseburgerGpuProbe', 'CheeseburgerGpuSmmu',
     'CheeseburgerGpuSmmu4K', 'CheeseburgerGpuCp', 'CheeseburgerGpuService',
     'CheeseburgerDpuScanout', 'CheeseburgerGpuAccelerator', 'CheeseburgerGpuPas',
     'CheeseburgerAutoReset', 'CheeseburgerCpuFreq', 'NativeKeyStoreEvents', 'KeyStoreProbe', 'KeyStoreFixture',
@@ -309,6 +312,9 @@ obj = O / 'verified-policy.o'
 run(['xcrun', 'clang', '-target', ASM_TARGET, '-c', policy, '-o', obj], 'verified-policy')
 compiled.append(obj)
 
+ath10k_out = R / 'drivers/Ath10kWifi/out/build-arm64'
+subprocess.run([sys.executable, str(R / 'scripts/build-ath10k-wifi.py'), str(ath10k_out)], env=ENV, check=True)
+compiled.extend(sorted(ath10k_out.glob('*.o')))
 archive = O / 'libCheeseburgerRuntime.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, *compiled], 'archive')
