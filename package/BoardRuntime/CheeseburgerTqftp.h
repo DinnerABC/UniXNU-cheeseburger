@@ -10,8 +10,6 @@
 #include <string.h>
 #include "CheeseburgerModemFat.h"
 
-extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
-
 namespace CbTqftp {
 
 constexpr uint32_t kLocalNode     = 1u;
@@ -266,7 +264,6 @@ struct Server {
 
         const char *base = strrchr(path, '/');
         base = base ? base + 1 : path;
-        if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("tftp-rx-rrq");
         if (logf) logf(6, "tqftp: RRQ '%s' blk=%u from %u:%x", path, reqBlk, sn, sp);
 
         closeTransfer();
@@ -311,7 +308,6 @@ struct Server {
         fileBuf = tmp;
         fileBufCap = kMaxFile;
         fileSz = sliceLen;
-        if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("tftp-rx-loaded");
         peerNode = sn;
         peerPort = sp;
         blkSize = reqBlk;

@@ -12,7 +12,6 @@
 #include <string.h>
 
 extern "C" int native_ufs_read_lun_4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
-extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
 
 namespace CbRmtfs {
 
@@ -456,18 +455,15 @@ struct Server {
         const uint8_t *tlv = qmi + 7;
         switch (msgId) {
         case kMsgOpen:
-            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("rmt-rx-open");
             handleOpen(sn, sp, txn, tlv, tlen);
             break;
         case kMsgClose:
             handleClose(sn, sp, txn, tlv, tlen);
             break;
         case kMsgRwIovec:
-            if (iovecCnt == 0 && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("rmt-rx-io");
             handleIovec(sn, sp, txn, tlv, tlen);
             break;
         case kMsgAllocBuff:
-            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("rmt-rx-alloc");
             handleAlloc(sn, sp, txn, tlv, tlen);
             break;
         case kMsgGetDevError:

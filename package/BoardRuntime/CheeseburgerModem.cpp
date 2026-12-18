@@ -9,13 +9,9 @@
 #include <stdint.h>
 #include <string.h>
 
-extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
-
 namespace {
 
-static inline void mdmStep(const char *tag) {
-    if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step(tag);
-}
+static void mdmStep(const char *tag);
 
 constexpr uint64_t kSmemBase     = 0x86000000ULL;
 constexpr uint32_t kSmemSize     = 0x00200000U;
@@ -153,6 +149,10 @@ static inline uint32_t align8(uint32_t n) { return (n + 7u) & ~7u; }
 
 static CbModemCallbacks gCb;
 static CbModemStatus gSt;
+
+static void mdmStep(const char *tag) {
+    if (gCb.logf && tag) gCb.logf(6, "modem: %s", tag);
+}
 static IOLock *gGlinkLock = nullptr;
 
 // Retained SMEM + APCS IPC mappings for live GLINK
