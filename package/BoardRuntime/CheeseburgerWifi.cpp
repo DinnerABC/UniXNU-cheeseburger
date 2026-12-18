@@ -649,7 +649,17 @@ static void drainPendingIrqs() {
 static CbTqftp::Server gTqftp;
 static CbRmtfs::Server gRmtfs;
 
+static uint32_t gRxPktCount = 0;
+
 static void glinkRxBridge(const void *pkt, size_t len) {
+    uint32_t n = ++gRxPktCount;
+    if (n >= 4 && n <= 8 && &cheeseburger_bootlog_step) {
+        char tag[32];
+        const uint8_t *b = static_cast<const uint8_t *>(pkt);
+        uint32_t t = (b && len >= 8) ? (b[0] == 1 ? b[4] : b[1]) : 0;
+        snprintf(tag, sizeof(tag), "qrtr-rx-%u-t%u", n, t);
+        cheeseburger_bootlog_step(tag);
+    }
     if (gRmtfs.interceptRx(pkt, len)) return;
     if (gTqftp.interceptRx(pkt, len)) return;
     nw_qrtr_glink_rx(pkt, len);
