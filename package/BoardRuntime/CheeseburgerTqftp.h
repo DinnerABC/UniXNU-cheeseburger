@@ -326,7 +326,14 @@ struct Server {
         if (op == 1u) { // RRQ
             handleRrq(sn, sp, pl, psz);
         } else if (op == 2u) { // WRQ (unsupported on read-only modem FAT)
-            if (logf) logf(6, "tqftp: WRQ refused from %u:%x", sn, sp);
+            char wpath[96] = {};
+            if (psz > 2) {
+                size_t n = strnlen(reinterpret_cast<const char *>(pl + 2), psz - 2);
+                if (n >= sizeof(wpath)) n = sizeof(wpath) - 1;
+                memcpy(wpath, pl + 2, n);
+                wpath[n] = 0;
+            }
+            if (logf) logf(6, "tqftp: WRQ '%s' refused from %u:%x", wpath, sn, sp);
             sendError(sn, sp, dp, 2, "Read-only");
         } else if (op == 4u && psz >= 4) { // ACK
             uint16_t ackBlk = rd16be(pl + 2);
