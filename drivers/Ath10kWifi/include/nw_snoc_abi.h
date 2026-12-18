@@ -28,6 +28,7 @@ struct nw_snoc_ops {
 
 void nw_snoc_configure(const struct nw_snoc_ops *ops);
 void nw_qrtr_glink_rx(const void *pkt, size_t len);
+extern uint32_t nw_qrtr_diag[8];
 
 #ifdef __cplusplus
 }

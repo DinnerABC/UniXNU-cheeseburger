@@ -27,6 +27,7 @@ extern "C" {
 volatile uint64_t cb_wifi[64];
 char cheeseburger_wifi_row[160];
 char cheeseburger_wifi_diag[224];
+char cheeseburger_wifi_qrtr[224];
 void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
 IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 void sheng_wifi_net_start(const uint8_t mac[6]);
@@ -731,6 +732,10 @@ static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
              nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
              gCeIrqCount, gNetStarted ? 1u : 0u,
              ms.mba_status, ms.segs_loaded);
+    snprintf(cheeseburger_wifi_qrtr, sizeof(cheeseburger_wifi_qrtr),
+             "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u",
+             nw_qrtr_diag[0], nw_qrtr_diag[1], nw_qrtr_diag[2], nw_qrtr_diag[3],
+             nw_qrtr_diag[4], nw_qrtr_diag[5], nw_qrtr_diag[6], nw_qrtr_diag[7]);
 }
 
 static inline void wifiStep(const char *tag) {
@@ -779,6 +784,10 @@ static void wifiWorkerThread(void *, wait_result_t) {
             gRpm.request(0x616f646cu, kLdos[i].id, 0x6e657773u, 1) == 0) {
             railsMask |= (1u << i);
         }
+    }
+    // Enable cxo_ref_clk_pin (RPM_SMD_RF_CLK2_PIN: "clka" id=5, "pccb"=1)
+    if (gRpm.request(0x616b6c63u, 5, 0x62636370u, 1) == 0) {
+        railsMask |= (1u << 4);
     }
     updateDiag(2, 0, railsMask, 0, 0, ms);
     wifiStep("wifi-s2-ldo");

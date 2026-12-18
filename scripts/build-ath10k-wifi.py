@@ -225,7 +225,7 @@ keep = {
     "_nw_wifi_control_transport_set", "_nw_wifi_control_attach",
     "_nw_wifi_control_detach", "_nw_wifi_control_receive",
     "_nw_wifi_control_writable", "_nw_wifi_control_stats_get",
-    "_nw_snoc_configure", "_nw_qrtr_glink_rx",
+    "_nw_snoc_configure", "_nw_qrtr_glink_rx", "_nw_qrtr_diag",
 }
 
 defined = set()
