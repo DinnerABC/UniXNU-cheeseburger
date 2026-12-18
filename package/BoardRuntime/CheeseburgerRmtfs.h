@@ -26,7 +26,8 @@ constexpr uint32_t kRmtfsPort     = 0x5010u;
 constexpr uint32_t kQrtrTypeData      = 1u;
 constexpr uint32_t kQrtrTypeHello     = 2u;
 constexpr uint32_t kQrtrTypeNewServer = 4u;
-constexpr uint32_t kQrtrTypeResumeTx  = 6u;
+constexpr uint32_t kQrtrTypeDelClient = 6u;
+constexpr uint32_t kQrtrTypeResumeTx  = 7u;
 constexpr uint32_t kQrtrTypePing      = 9u;
 constexpr uint32_t kQrtrTypeNewLookup = 10u;
 
@@ -435,7 +436,7 @@ struct Server {
             put32le(r + 0, kQrtrTypeResumeTx);
             put32le(r + 4, dn);
             put32le(r + 8, dp);
-            sendQrtrV1(kQrtrTypeResumeTx, dn, dp, sn, sp, r, sizeof(r));
+            sendQrtrV1(kQrtrTypeResumeTx, kLocalNode, kQrtrPortCtrl, sn, kQrtrPortCtrl, r, sizeof(r));
         }
 
         const uint8_t *qmi = b + hl;
@@ -443,6 +444,9 @@ struct Server {
         uint16_t txn   = rd16le(qmi + 1);
         uint16_t msgId = rd16le(qmi + 3);
         uint16_t tlen  = rd16le(qmi + 5);
+        if (logf && (msgId != kMsgRwIovec || iovecCnt < 4)) {
+            logf(6, "rmtfs: rx qt=%u id=%u txn=%u len=%u cfm=%u from %u:%x", qtype, msgId, txn, tlen, confirm, sn, sp);
+        }
         if (qtype != kQmiReq || 7u + tlen > psz)
             return true;
 

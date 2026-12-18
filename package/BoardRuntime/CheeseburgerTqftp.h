@@ -25,7 +25,8 @@ constexpr uint32_t kTqftpXferPort = 0x5001u;
 constexpr uint32_t kQrtrTypeData      = 1u;
 constexpr uint32_t kQrtrTypeHello     = 2u;
 constexpr uint32_t kQrtrTypeNewServer = 4u;
-constexpr uint32_t kQrtrTypeResumeTx  = 6u;
+constexpr uint32_t kQrtrTypeDelClient = 6u;
+constexpr uint32_t kQrtrTypeResumeTx  = 7u;
 constexpr uint32_t kQrtrTypePing      = 9u;
 constexpr uint32_t kQrtrTypeNewLookup = 10u;
 
@@ -317,7 +318,7 @@ struct Server {
             put32le(r + 0, kQrtrTypeResumeTx);
             put32le(r + 4, dn);
             put32le(r + 8, dp);
-            sendQrtrV1(kQrtrTypeResumeTx, dn, dp, sn, sp, r, sizeof(r));
+            sendQrtrV1(kQrtrTypeResumeTx, kLocalNode, kQrtrPortCtrl, sn, kQrtrPortCtrl, r, sizeof(r));
         }
 
         const uint8_t *pl = b + hl;
