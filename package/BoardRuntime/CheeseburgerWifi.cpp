@@ -20,6 +20,7 @@
 #include "CheeseburgerModem.h"
 #include "CheeseburgerWifiBdwlan.h"
 #include "nw_abi.h"
+#include "nw_control_endpoint.h"
 #include "nw_snoc_abi.h"
 
 extern "C" {
@@ -696,6 +697,14 @@ static const struct lx_platform gPlat = {
     .preempt_enable = nullptr,
 };
 
+static int wifiCtlSend(void *, uint64_t, const void *, size_t) {
+    return NW_CONTROL_SEND_CLOSED;
+}
+
+static void wifiCtlWake(void *) {
+    thread_wakeup(&gWakeEvent);
+}
+
 static struct nw_board gBoard = {};
 
 static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
@@ -842,6 +851,11 @@ static void wifiWorkerThread(void *, wait_result_t) {
     gBoard.bar = const_cast<uint32_t *>(gWcnMmio.va);
     gBoard.bar_len = kWcnMmioSz;
     gBoard.irq_base = kCeIrqBase;
+
+    static const struct nw_control_transport kCtlTransport = {
+        nullptr, wifiCtlSend, wifiCtlWake
+    };
+    nw_wifi_control_transport_set(&kCtlTransport);
 
     nw_wifi_set_platform(&gPlat);
     int wrc = nw_wifi_start(&gPlat, &gBoard);
