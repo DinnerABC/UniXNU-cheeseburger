@@ -491,11 +491,13 @@ struct DmaArena {
     IOMemoryMap *msaMap = nullptr;
     uint8_t *msaVa = nullptr;
     IOBufferMemoryDescriptor *desc = nullptr;
+    IOMemoryMap *dmaMap = nullptr;
     IOLock *lock = nullptr;
     uint8_t *va = nullptr;
     uint64_t pa = 0;
     uint8_t used[kTotalPages] = {};
     uint32_t runLen[kTotalPages] = {};
+    uint32_t mapCount = 0;
     bool msaUsed = false;
 
     bool init() {
@@ -510,14 +512,33 @@ struct DmaArena {
         __asm__ volatile("dsb sy" ::: "memory");
 
         desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut,
+            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut | kIOMemoryMapperNone,
             kTotalBytes, 0x00000000FFF00000ULL);
         if (!desc || desc->prepare() != kIOReturnSuccess) return false;
-        va = static_cast<uint8_t *>(desc->getBytesNoCopy());
-        pa = desc->getPhysicalSegment(0, nullptr);
-        if (!va || !pa) return false;
-        memset(va, 0, kTotalBytes);
-        dcacheCleanInv(va, kTotalBytes);
+        void *cachedVa = desc->getBytesNoCopy();
+        IOByteCount span = 0;
+        pa = desc->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
+        if (!cachedVa || !pa || span < kTotalBytes) return false;
+        // Zero and flush the cacheable kernel alias completely before establishing
+        // a Normal Non-Cacheable (Write-Combine) alias so no dirty cache lines remain.
+        memset(cachedVa, 0, kTotalBytes);
+        dcacheCleanInv(cachedVa, kTotalBytes);
+
+        // Map the 15 MiB DMA arena as Normal Non-Cacheable (kIOMapWriteCombineCache).
+        // Upstream ath10k treats dma_alloc_coherent() (CE rings, RRI, HTT rings) as
+        // hardware-coherent and never flushes dcache before ringing CE doorbells;
+        // with a cached alias, CE descriptors stay 0x0 in DDR and WCN3990 DMAs to
+        // PA 0x00000000 (TrustZone/BootROM XPU violation -> instant SoC hang).
+        dmaMap = desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        if (!dmaMap) {
+            IODeviceMemory *dm = IODeviceMemory::withRange(pa, kTotalBytes);
+            dmaMap = dm ? dm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+            OSSafeReleaseNULL(dm);
+        }
+        if (!dmaMap) return false;
+        va = reinterpret_cast<uint8_t *>(dmaMap->getVirtualAddress());
+        if (!va) return false;
+        __asm__ volatile("dsb sy" ::: "memory");
         return true;
     }
 
@@ -542,7 +563,7 @@ struct DmaArena {
                     runLen[start] = uint32_t(pages);
                     uint8_t *p = va + start * kPageSize;
                     memset(p, 0, pages * kPageSize);
-                    dcacheCleanInv(p, pages * kPageSize);
+                    __asm__ volatile("dsb sy" ::: "memory");
                     if (bus) *bus = pa + start * kPageSize;
                     IOLockUnlock(lock);
                     return p;
@@ -572,19 +593,20 @@ struct DmaArena {
     }
 
     uint64_t map(void *p, size_t n, int dir) {
+        (void)dir;
         if (!va || !p) return 0;
         uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(va);
         if (off >= kTotalBytes || off + n > kTotalBytes) return 0;
-        if (dir == 1) dcacheClean(p, n);
-        else dcacheCleanInv(p, n);
+        __asm__ volatile("dsb sy" ::: "memory");
+        uint32_t cnt = ++mapCount;
+        if (cnt == 1u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost1");
+        else if (cnt == 2750u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost-ok");
         return pa + off;
     }
 
     void sync(uint64_t bus, size_t n, int dir) {
-        if (!va || bus < pa || bus - pa >= kTotalBytes) return;
-        void *p = va + (bus - pa);
-        if (dir == 1) dcacheClean(p, n);
-        else dcacheCleanInv(p, n);
+        (void)bus; (void)n; (void)dir;
+        __asm__ volatile("dsb sy" ::: "memory");
     }
 } gDma;
 
@@ -651,11 +673,14 @@ static const uint8_t kWcn3990Fw5Meta[84] = {
     0x03,0x00,0x00,0x00,
 };
 
+static volatile bool gFw5Loaded = false;
+
 static int platFwGet(const char *name, const uint8_t **data, size_t *size) {
     if (!name || !data || !size) return -22;
     const char *base = strrchr(name, '/');
     base = base ? base + 1 : name;
     if (strcmp(base, "firmware-5.bin") == 0) {
+        gFw5Loaded = true;
         if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-fw5");
         *data = kWcn3990Fw5Meta;
         *size = sizeof(kWcn3990Fw5Meta);
@@ -831,6 +856,11 @@ static void glinkPollBridge(void *) {
 }
 
 static void platPoll() {
+    static bool sHtcWaitLogged = false;
+    if (gFw5Loaded && !sHtcWaitLogged && &cheeseburger_bootlog_step) {
+        sHtcWaitLogged = true;
+        cheeseburger_bootlog_step("wifi-htc-wait");
+    }
     cb_modem_glink_poll(glinkRxBridge);
     drainPendingIrqs();
     nw_wifi_poll();
