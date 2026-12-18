@@ -46,6 +46,14 @@ constexpr uint64_t kAnoc2SmmuPa  = 0x016c0000ULL;
 constexpr uint32_t kAnoc2SmmuSz  = 0x00040000U;
 constexpr uint64_t kWcnMmioPa    = 0x18800000ULL;
 constexpr uint32_t kWcnMmioSz    = 0x00800000U;
+constexpr uint64_t kGicdPa       = 0x17a00000ULL;
+constexpr uint32_t kGicdSz       = 0x00001000U;
+constexpr uint32_t kWcnCeBase    = 0x00240000U;
+constexpr uint32_t kWcnCeStride  = 0x00001000U;
+constexpr uint32_t kWcnCeHostIeOff  = 0x2cU;
+constexpr uint32_t kWcnCeHostIeMask = 0x1fU;   // copy_complete (bit 0) | wm_mask (bits 4:1)
+constexpr uint32_t kWcnCeMiscIeOff  = 0x34U;
+constexpr uint32_t kWcnCeMiscIeMask = 0x3e0U;  // err_mask (bits 9:5)
 
 constexpr int kCeIrqBase = 100;
 constexpr int kCeCount   = 12;
@@ -668,17 +676,55 @@ static int platFwGet(const char *name, const uint8_t **data, size_t *size) {
 // ---- CE Interrupt delivery & Worker wakeup ----
 static volatile uint32_t gPendingCeMask = 0;
 static volatile uint32_t gCeIrqCount = 0;
+static volatile uint32_t gCeMaskedMask = 0;
+static volatile bool gWcnMmioActive = false;
+static uint32_t gCeIrqRepeats[kCeCount] = {};
 static int gWakeEvent = 0;
 static bool gNetStarted = false;
 static RegWin gWcnMmio;
+static RegWin gGicd;
+
+static void maskCeSpiGicd(uint32_t idx) {
+    if (gGicd.va && idx < kCeCount) {
+        uint32_t intid = 32u + kCeSpis[idx];
+        wr32(gGicd, 0x180u + (intid / 32u) * 4u, 1u << (intid % 32u));
+        __atomic_fetch_or(&gCeMaskedMask, 1u << idx, __ATOMIC_RELEASE);
+    }
+}
 
 static void ceIrqHandler(void *ctx) {
     uint32_t idx = uint32_t(reinterpret_cast<uintptr_t>(ctx));
-    if (idx < kCeCount) {
-        __atomic_fetch_or(&gPendingCeMask, 1u << idx, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gCeIrqCount, 1u, __ATOMIC_RELAXED);
-        thread_wakeup(&gWakeEvent);
+    if (idx >= kCeCount) return;
+
+    // WCN3990 CE SPIs are level-high. ArmCpu::interrupt() loops in primary IRQ
+    // context until ICC_IAR1_EL1 >= 1020, so the ISR MUST disable the CE interrupt
+    // in WCN3990 hardware before returning (matching ath10k_snoc_per_engine_handler()).
+    bool mmioReady = __atomic_load_n(&gWcnMmioActive, __ATOMIC_ACQUIRE) && (gWcnMmio.va != nullptr);
+    if (mmioReady) {
+        uint32_t ceBase = kWcnCeBase + kWcnCeStride * idx;
+        uint32_t hostIe = rd32(gWcnMmio, ceBase + kWcnCeHostIeOff);
+        if (hostIe & kWcnCeHostIeMask) {
+            wr32(gWcnMmio, ceBase + kWcnCeHostIeOff, hostIe & ~kWcnCeHostIeMask);
+        }
+        uint32_t miscIe = rd32(gWcnMmio, ceBase + kWcnCeMiscIeOff);
+        if (miscIe & kWcnCeMiscIeMask) {
+            wr32(gWcnMmio, ceBase + kWcnCeMiscIeOff, miscIe & ~kWcnCeMiscIeMask);
+        }
+    } else {
+        // Spurious SPI before WCN3990 is clocked: mask in GICD instead of touching MMIO.
+        maskCeSpiGicd(idx);
     }
+
+    uint32_t bit = 1u << idx;
+    uint32_t before = __atomic_fetch_or(&gPendingCeMask, bit, __ATOMIC_ACQ_REL);
+    if (!(before & bit)) {
+        gCeIrqRepeats[idx] = 0;
+    } else if (mmioReady && ++gCeIrqRepeats[idx] >= 1000u) {
+        // Safety net (matching coachz_wifi.c): never allow a stuck level-high SPI to lock CPU0.
+        maskCeSpiGicd(idx);
+    }
+    __atomic_fetch_add(&gCeIrqCount, 1u, __ATOMIC_RELAXED);
+    thread_wakeup(&gWakeEvent);
 }
 
 static void drainPendingIrqs() {
@@ -706,6 +752,9 @@ static void traceWlfwQmi(const char *dir, const uint8_t *b, size_t len) {
     if (7u + tl <= psz && tl >= 7 && q[7] == 2u) {
         res = uint16_t(q[10]) | (uint16_t(q[11]) << 8);
         err = uint16_t(q[12]) | (uint16_t(q[13]) << 8);
+    }
+    if (dir && dir[0] == 'r' && qt == 2u && mid == 0x22u && res == 0u) {
+        __atomic_store_n(&gWcnMmioActive, true, __ATOMIC_RELEASE);
     }
     wifiLogfImpl(6, "wlfw-%s: qt=%u mid=0x%x txn=%u len=%u res=%u err=%u", dir, qt, mid, txn, tl, res, err);
 }
@@ -829,16 +878,17 @@ static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
     cb_wifi[8] = uint64_t(int64_t(nw_wifi_stats.last_err));
     cb_wifi[9] = gCeIrqCount;
     cb_wifi[10] = gNetStarted ? 1 : 0;
+    cb_wifi[11] = gCeMaskedMask;
 
     snprintf(cheeseburger_wifi_row, sizeof(cheeseburger_wifi_row),
              "CB WIFI stg=%u err=%d rails=%x smmu=%d irq=%d mdm=%u/%d gl=%u/%u/%u",
              topStage, topErr, railsMask, smmuSids, irqsAttached,
              ms.stage, ms.err, ms.glink_open, ms.glink_tx_cnt, ms.glink_rx_cnt);
     snprintf(cheeseburger_wifi_diag, sizeof(cheeseburger_wifi_diag),
-             "CB WIFI2 ath=%u/%d scans=%u bss=%u ceirq=%u net=%u mba=%x segs=%u smp2p=%x",
+             "CB WIFI2 ath=%u/%d scans=%u bss=%u ceirq=%u/%x net=%u mba=%x segs=%u smp2p=%x",
              nw_wifi_stats.stage, nw_wifi_stats.last_err,
              nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
-             gCeIrqCount, gNetStarted ? 1u : 0u,
+             gCeIrqCount, gCeMaskedMask, gNetStarted ? 1u : 0u,
              ms.mba_status, ms.segs_loaded, ms.smp2p_bits);
     snprintf(cheeseburger_wifi_qrtr, sizeof(cheeseburger_wifi_qrtr),
              "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u tftp=%u/%u/%u rmt=%u/%u/%u",
@@ -940,6 +990,7 @@ static void wifiWorkerThread(void *, wait_result_t) {
         wifiStep("wifi-s4-fail");
         return;
     }
+    mapWin(gGicd, kGicdPa, kGicdSz);
 
     if (&armcpu_spi_attach) {
         for (int i = 0; i < kCeCount; ++i) {
