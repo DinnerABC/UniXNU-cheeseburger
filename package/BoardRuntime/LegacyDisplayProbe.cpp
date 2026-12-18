@@ -715,23 +715,28 @@ extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
 extern "C" void cheeseburger_buttons_probe(void);
 extern "C" void cheeseburger_touch_probe(void);
-extern "C" void cheeseburger_usb_probe(void);
-extern "C" void cheeseburger_wifi_probe(void);
+extern "C" void cheeseburger_usb_probe(void) __attribute__((weak_import));
+extern "C" void cheeseburger_wifi_probe(void) __attribute__((weak_import));
 extern "C" void cheeseburger_disp_probe(void);
 extern "C" void cheeseburger_gpu_probe(void);
 extern "C" void cheeseburger_cpufreq_probe(void);
 extern "C" void cheeseburger_auto_reset_start(void);
 void native_legacy_display_late_probe(void) {
-    native_hid_input_probe();
-    cheeseburger_buttons_probe();
-    cheeseburger_touch_probe();
-    cheeseburger_usb_probe();
-    cheeseburger_wifi_probe();
-    cheeseburger_disp_probe();
-    cheeseburger_gpu_probe();
+    // Mature startup order aligned with upstream sheng-unixnu:
+    //   Phase 1: Security (AKS/KeyStore) + CPUFreq + AutoReset (boosts all later init)
+    //   Phase 2: GPU (publish AGXAccelerator / SMMU / CP before backboardd & peripherals)
+    //   Phase 3: Input & async connectivity peripherals (weak-import optional modules)
+    //   Phase 4: Buttons / Display scanout / HID / IOSurface & NativeLegacyDisplay
+    native_keystore_probe();
     cheeseburger_cpufreq_probe();
     cheeseburger_auto_reset_start();
-    native_keystore_probe();
+    cheeseburger_gpu_probe();
+    cheeseburger_touch_probe();
+    if (&cheeseburger_wifi_probe) cheeseburger_wifi_probe();
+    if (&cheeseburger_usb_probe) cheeseburger_usb_probe();
+    cheeseburger_buttons_probe();
+    cheeseburger_disp_probe();
+    native_hid_input_probe();
     /* Unselected board peripheral; no MSM8998 provider qualified. */
     /* Unselected board peripheral; no MSM8998 provider qualified. */
     /* Unselected board peripheral; no MSM8998 provider qualified. */
