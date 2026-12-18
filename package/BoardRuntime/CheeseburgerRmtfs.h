@@ -12,6 +12,7 @@
 #include <string.h>
 
 extern "C" int native_ufs_read_lun_4k(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst);
+extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
 
 namespace CbRmtfs {
 
@@ -170,7 +171,7 @@ struct Server {
         uint8_t *blk = static_cast<uint8_t *>(IOMalloc(4096));
         if (!blk) return false;
         bool found = false;
-        if (native_ufs_read_lun_4k(lun, 1, 1, blk) == 0 && memcmp(blk, "EFI PART", 8) == 0) {
+        if (native_ufs_read_lun_4k(lun, 1, 1, blk) != 0 && memcmp(blk, "EFI PART", 8) == 0) {
             uint64_t entLba = rd64le(blk + 72);
             uint32_t numEnt = rd32le(blk + 80);
             uint32_t entSz  = rd32le(blk + 84);
@@ -178,7 +179,7 @@ struct Server {
                 uint32_t perBlk = 4096u / entSz;
                 uint32_t blks = (numEnt + perBlk - 1u) / perBlk;
                 for (uint32_t b = 0; b < blks && !found; ++b) {
-                    if (native_ufs_read_lun_4k(lun, entLba + b, 1, blk) != 0) break;
+                    if (native_ufs_read_lun_4k(lun, entLba + b, 1, blk) == 0) break;
                     for (uint32_t e = 0; e < perBlk && (b * perBlk + e) < numEnt; ++e) {
                         const uint8_t *ent = blk + e * entSz;
                         uint64_t firstLba = rd64le(ent + 32);
@@ -382,7 +383,7 @@ struct Server {
                         uint64_t lba4k = absByte / 4096ULL;
                         uint32_t inBlk = uint32_t(absByte % 4096ULL);
                         if (lba4k != cachedLba) {
-                            if (native_ufs_read_lun_4k(c->lun, lba4k, 1, blk) != 0) { ok = false; break; }
+                            if (native_ufs_read_lun_4k(c->lun, lba4k, 1, blk) == 0) { ok = false; break; }
                             cachedLba = lba4k;
                         }
                         memcpy(dmaVa + dstOff, blk + inBlk, kSectorSize);
@@ -446,11 +447,24 @@ struct Server {
 
         const uint8_t *tlv = qmi + 7;
         switch (msgId) {
-        case kMsgOpen:        handleOpen(sn, sp, txn, tlv, tlen); break;
-        case kMsgClose:       handleClose(sn, sp, txn, tlv, tlen); break;
-        case kMsgRwIovec:     handleIovec(sn, sp, txn, tlv, tlen); break;
-        case kMsgAllocBuff:   handleAlloc(sn, sp, txn, tlv, tlen); break;
-        case kMsgGetDevError: handleDevError(sn, sp, txn); break;
+        case kMsgOpen:
+            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("rmt-rx-open");
+            handleOpen(sn, sp, txn, tlv, tlen);
+            break;
+        case kMsgClose:
+            handleClose(sn, sp, txn, tlv, tlen);
+            break;
+        case kMsgRwIovec:
+            if (iovecCnt == 0 && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("rmt-rx-io");
+            handleIovec(sn, sp, txn, tlv, tlen);
+            break;
+        case kMsgAllocBuff:
+            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("rmt-rx-alloc");
+            handleAlloc(sn, sp, txn, tlv, tlen);
+            break;
+        case kMsgGetDevError:
+            handleDevError(sn, sp, txn);
+            break;
         default:
             errCnt++;
             sendQmiResp(sn, sp, txn, msgId, 1u, 2u, nullptr, 0);

@@ -10,6 +10,8 @@
 #include <string.h>
 #include "CheeseburgerModemFat.h"
 
+extern "C" void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
+
 namespace CbTqftp {
 
 constexpr uint32_t kLocalNode     = 1u;
@@ -37,6 +39,7 @@ struct Server {
 
     // Active single-session TFTP read state (Qualcomm MPSS loads one file at a time)
     uint8_t *fileBuf = nullptr;
+    size_t fileBufCap = 0;
     size_t fileSz = 0;
     uint32_t peerNode = 0;
     uint32_t peerPort = 0;
@@ -106,8 +109,9 @@ struct Server {
 
     void closeTransfer() {
         if (fileBuf) {
-            IOFree(fileBuf, fileSz ? fileSz : 1u);
+            IOFree(fileBuf, fileBufCap);
             fileBuf = nullptr;
+            fileBufCap = 0;
         }
         fileSz = 0;
         active = false;
@@ -215,6 +219,7 @@ struct Server {
         // Extract basename (e.g. "/readonly/firmware/image/wlanmdsp.mbn" -> "wlanmdsp.mbn")
         const char *base = strrchr(path, '/');
         base = base ? base + 1 : path;
+        if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("tftp-rx-rrq");
         if (logf) logf(6, "tqftp: RRQ '%s' (base='%s') blk=%u from %u:%x", path, base, reqBlk, sn, sp);
 
         // Serve from UFS LUN 4 modem FAT16 image/<base>
@@ -223,8 +228,8 @@ struct Server {
             sendError(sn, sp, kTqftpPort, 1, "fat not ready");
             return;
         }
-        // First query file size (read up to 8 MiB max)
-        constexpr size_t kMaxFile = 8u * 1024u * 1024u;
+        // Single 4 MiB buffer (wlanmdsp.mbn is 3.2 MiB) — avoid 8 MiB allocation + double-copy
+        constexpr size_t kMaxFile = 4u * 1024u * 1024u;
         uint8_t *tmp = static_cast<uint8_t *>(IOMalloc(kMaxFile));
         if (!tmp) { sendError(sn, sp, kTqftpPort, 3, "oom"); return; }
         size_t got = 0;
@@ -235,17 +240,15 @@ struct Server {
             sendError(sn, sp, kTqftpPort, 1, "File not found");
             return;
         }
-        // Apply optional seek/rsize slice (used by MPSS ELF segment reads)
+        // Apply optional seek/rsize slice in-place
         size_t sliceOff = (wantSeek && reqSeek < got) ? size_t(reqSeek) : (wantSeek ? got : 0);
         size_t sliceLen = got - sliceOff;
         if (wantRsize && reqRsize < sliceLen) sliceLen = size_t(reqRsize);
-        // Shrink to exact transfer size
-        size_t allocSz = sliceLen ? sliceLen : 1u;
-        fileBuf = static_cast<uint8_t *>(IOMalloc(allocSz));
-        if (!fileBuf) { IOFree(tmp, kMaxFile); sendError(sn, sp, kTqftpPort, 3, "oom"); return; }
-        if (sliceLen) memcpy(fileBuf, tmp + sliceOff, sliceLen);
-        IOFree(tmp, kMaxFile);
+        if (sliceOff && sliceLen) memmove(tmp, tmp + sliceOff, sliceLen);
+        fileBuf = tmp;
+        fileBufCap = kMaxFile;
         fileSz = sliceLen;
+        if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("tftp-rx-loaded");
         peerNode = sn;
         peerPort = sp;
         blkSize = reqBlk;
