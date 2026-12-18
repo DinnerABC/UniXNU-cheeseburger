@@ -1052,4 +1052,35 @@ void cb_modem_get_status(struct CbModemStatus *st) {
     if (st) *st = gSt;
 }
 
+// Read Qualcomm SMEM_SSR_REASON_MSS0 (item 421) from private APSS<->Modem partition
+// or global SMEM heap table (offset 0x20 + item*16: {u32 allocated, u32 offset, u32 size, u32 aux}).
+size_t cb_modem_read_ssr_reason(char *out, size_t cap) {
+    if (!out || cap < 2 || !gSmem.va) return 0;
+    out[0] = 0;
+    uint32_t off = 0, sz = 0;
+    if (!smemFindItem(421u, off, sz)) {
+        // Fallback: global SMEM legacy table at gSmem + 0x20 + 421 * 16
+        uint32_t ent = 0x20u + 421u * 16u;
+        if (ent + 16u <= kSmemSize) {
+            uint32_t alloc = rd32(gSmem, ent + 0);
+            uint32_t gOff  = rd32(gSmem, ent + 4);
+            uint32_t gSz   = rd32(gSmem, ent + 8);
+            if (alloc == 1u && gOff < kSmemSize && gSz > 0 && gOff + gSz <= kSmemSize) {
+                off = gOff;
+                sz = gSz;
+            }
+        }
+    }
+    if (!off || !sz || off + sz > kSmemSize) return 0;
+    const uint8_t *src = gSmem.bytes() + off;
+    size_t n = 0;
+    for (size_t i = 0; i < sz && n + 1 < cap; ++i) {
+        uint8_t c = src[i];
+        if (c == 0) break;
+        out[n++] = (c >= 32 && c < 127) ? char(c) : ' ';
+    }
+    out[n] = 0;
+    return n;
+}
+
 } // extern "C"

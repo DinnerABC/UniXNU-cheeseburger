@@ -30,6 +30,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
 int cb_modem_glink_tx(const void *pkt, size_t len);
 void cb_modem_glink_poll(void (*rx_cb)(const void *pkt, size_t len));
 void cb_modem_get_status(struct CbModemStatus *st);
+size_t cb_modem_read_ssr_reason(char *out, size_t cap);
 
 #ifdef __cplusplus
 }
