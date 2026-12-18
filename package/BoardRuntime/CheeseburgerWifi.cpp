@@ -13,14 +13,15 @@
 //      + settle window before allocating DMA or loading MPSS/WCN3990 firmware.
 //   3. CPU fairness & fault isolation: named "wifi" thread, preemption hooks, 2 ms
 //      thread_yield_to_preemption() fairness guard, and clean halt/exit on fatal error.
-//   4. Sub-page 256-byte block DMA arena (4 KiB aligned for >=4 KiB requests) to cut
-//      ath10k_snoc_rx_post() footprint by ~5 MiB and eliminate O(N^2) scan overhead.
+//   4. Zero-VM-impact no-map reserved WC DMA arena (11 MiB pil_slpi + 4 MiB pil_video,
+//      <4 GiB, zero inTaskWithPhysicalMask compaction, zero cached/WC physmap alias,
+//      256-byte sub-page blocks with 4 KiB alignment for >=4 KiB requests).
 //
 // Boot-args:
-//   cb-wifi=1           enable bring-up (opt-in; safe no-op when unset)
-//   cb-wifi-wait-ui=1   wait for desktop frames before starting (default 1; 0 = fixed delay)
-//   cb-wifi-wait-max=60 max seconds to wait for UI frames before proceeding (default 60)
-//   cb-wifi-settle=3    extra settle seconds after UI frames appear (default 3)
+//   cb-wifi=1            enable bring-up (opt-in; safe no-op when unset)
+//   cb-wifi-wait-ui=1    strict desktop-first gate: abort if UI frames < 2 (default 1; 0 = fixed delay)
+//   cb-wifi-wait-max=240 max seconds to wait for UI frames before aborting (default 240)
+//   cb-wifi-settle=5     extra settle seconds after UI frames appear (default 5)
 //   cb-wifi-delay=15    fixed delay seconds when cb-wifi-wait-ui=0 (default 15)
 //   cb-wifi-max=99      stop after stage N (1..6) for staged bring-up
 //   cb-wifi-irq=0       0 = worker-thread CE polling (default), 1 = attach 12 CE SPIs
@@ -538,22 +539,25 @@ static int configureAnoc2SmmuBypass() {
     return configured;
 }
 
-// ---- Multi-Chunk Sub-Page WC DMA Arena (< 4 GiB) + 1 MiB no-map WCN3990 MSA ----
-// WCN3990 MSA (1 MiB) is backed by unused no-map pil_slpi_region (0x94A00000) so
-// SCM MP_ASSIGN NEVER touches XNU kernel-managed RAM.
-// Because Wi-Fi bring-up runs AFTER desktop boot (when physical RAM is fragmented),
-// we allocate multiple smaller physically contiguous <4 GiB WC chunks (2 MiB down to
-// 64 KiB, 4 KiB-aligned) totaling up to 16 MiB instead of one monolithic 15 MiB block.
+// ---- Zero-VM-Impact No-Map Reserved WC DMA Arena (< 4 GiB) + 1 MiB WCN3990 MSA ----
+// Backed exclusively by unused DTS no-map reserved DRAM (never in XNU's cached physmap):
+//   - 0x94A00000 (1 MiB in pil_slpi_region): WCN3990 MSA (for SCM MP_ASSIGN)
+//   - 0x94B00000 (11 MiB in pil_slpi_region): primary DMA pool (after RMTFS 0x94800000+2M & MSA 0x94A00000+1M)
+//   - 0x94000000 (4 MiB in pil_video_region): secondary DMA pool (below modem.mdt 0x944f0000+64K)
+// Eliminates late IOBufferMemoryDescriptor::inTaskWithPhysicalMask (no XNU VM compaction,
+// no fragmentation failure, no dual-cacheability alias against XNU cached physmap).
 struct DmaArena {
     static constexpr uint64_t kMsaPhys     = 0x94A00000ULL;
     static constexpr size_t kMsaBytes      = 1u * 1024u * 1024u;
-    static constexpr size_t kTargetBytes   = 16u * 1024u * 1024u;
+    static constexpr uint64_t kPool0Phys   = 0x94B00000ULL;
+    static constexpr size_t kPool0Bytes    = 11u * 1024u * 1024u;
+    static constexpr uint64_t kPool1Phys   = 0x94000000ULL;
+    static constexpr size_t kPool1Bytes    = 4u * 1024u * 1024u;
     static constexpr size_t kMinBytes      = 8u * 1024u * 1024u;
     static constexpr size_t kBlockSize     = 256u;
-    static constexpr unsigned kMaxChunks   = 64u;
+    static constexpr unsigned kMaxChunks   = 4u;
 
     struct Chunk {
-        IOBufferMemoryDescriptor *desc = nullptr;
         IOMemoryMap *dmaMap = nullptr;
         uint8_t *va = nullptr;
         uint64_t pa = 0;
@@ -601,31 +605,17 @@ struct DmaArena {
     uint32_t mapCount = 0;
     bool msaUsed = false;
 
-    bool allocChunk(size_t wantBytes) {
-        if (chunkCount >= kMaxChunks) return false;
-        IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut | kIOMemoryMapperNone,
-            wantBytes, 0x00000000FFFFF000ULL);
-        if (!d) return false;
-        if (d->prepare() != kIOReturnSuccess) { d->release(); return false; }
-        void *cachedVa = d->getBytesNoCopy();
-        IOByteCount span = 0;
-        uint64_t phys = d->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
-        if (!cachedVa || !phys || span < wantBytes || phys + wantBytes > 0x100000000ULL) {
-            d->complete(); d->release(); return false;
-        }
-        memset(cachedVa, 0, wantBytes);
-        dcacheCleanInv(cachedVa, wantBytes);
-
-        IOMemoryMap *m = d->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    bool mapReservedChunk(uint64_t phys, size_t wantBytes) {
+        if (chunkCount >= kMaxChunks || !wantBytes) return false;
+        IODeviceMemory *dm = IODeviceMemory::withRange(phys, wantBytes);
+        IOMemoryMap *m = dm ? dm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        OSSafeReleaseNULL(dm);
         if (!m) {
-            IODeviceMemory *dm = IODeviceMemory::withRange(phys, wantBytes);
-            m = dm ? dm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-            OSSafeReleaseNULL(dm);
+            wifiLogfImpl(3, "dma-arena: map failed @0x%llx (%zuKiB)", phys, wantBytes >> 10);
+            return false;
         }
-        if (!m) { d->complete(); d->release(); return false; }
         uint8_t *virt = reinterpret_cast<uint8_t *>(m->getVirtualAddress());
-        if (!virt) { m->release(); d->complete(); d->release(); return false; }
+        if (!virt) { m->release(); return false; }
 
         size_t blks = wantBytes / kBlockSize;
         size_t bmBytes = (blks + 7u) / 8u;
@@ -635,14 +625,20 @@ struct DmaArena {
         if (!bm || !rl) {
             if (bm) IOFree(bm, bmBytes);
             if (rl) IOFree(rl, rlBytes);
-            m->release(); d->complete(); d->release();
+            m->release();
             return false;
         }
         memset(bm, 0, bmBytes);
         memset(rl, 0, rlBytes);
 
+        for (size_t off = 0; off < wantBytes; off += (1u << 20)) {
+            size_t slice = (wantBytes - off < (1u << 20)) ? (wantBytes - off) : (1u << 20);
+            memset(virt + off, 0, slice);
+            __asm__ volatile("dsb sy" ::: "memory");
+            IOSleep(1);
+        }
+
         Chunk &c = chunks[chunkCount++];
-        c.desc = d;
         c.dmaMap = m;
         c.va = virt;
         c.pa = phys;
@@ -677,37 +673,17 @@ struct DmaArena {
         memset(msaVa, 0, kMsaBytes);
         __asm__ volatile("dsb sy" ::: "memory");
 
-        static const size_t kStepSizes[] = {
-            2u * 1024u * 1024u,
-            1u * 1024u * 1024u,
-            512u * 1024u,
-            256u * 1024u,
-            128u * 1024u,
-            64u * 1024u,
-        };
-        size_t maxChunk = 0, minChunk = SIZE_MAX;
-        size_t stepIdx = 0;
-        while (totalBytes < kTargetBytes && chunkCount < kMaxChunks && stepIdx < (sizeof(kStepSizes) / sizeof(kStepSizes[0]))) {
-            size_t want = kStepSizes[stepIdx];
-            if (totalBytes + want > kTargetBytes && stepIdx + 1 < (sizeof(kStepSizes) / sizeof(kStepSizes[0]))) {
-                stepIdx++;
-                continue;
-            }
-            if (allocChunk(want)) {
-                if (want > maxChunk) maxChunk = want;
-                if (want < minChunk) minChunk = want;
-            } else {
-                stepIdx++;
-            }
-        }
+        mapReservedChunk(kPool0Phys, kPool0Bytes);
+        mapReservedChunk(kPool1Phys, kPool1Bytes);
         __asm__ volatile("dsb sy" ::: "memory");
+
         if (totalBytes < kMinBytes || chunkCount == 0) {
-            wifiLogfImpl(3, "dma-arena: insufficient DMA memory (%zuKiB in %u chunks, need >=%zuKiB)",
-                         totalBytes >> 10, chunkCount, kMinBytes >> 10);
+            wifiLogfImpl(3, "dma-arena: insufficient reserved DMA (%zuKiB in %u chunks)",
+                         totalBytes >> 10, chunkCount);
             return false;
         }
-        wifiLogfImpl(6, "dma-arena: ready %zuKiB in %u chunks (max=%zuKiB min=%zuKiB)",
-                     totalBytes >> 10, chunkCount, maxChunk >> 10, minChunk >> 10);
+        wifiLogfImpl(6, "dma-arena: ready %zuKiB reserved no-map WC in %u chunks (0x%llx + 0x%llx)",
+                     totalBytes >> 10, chunkCount, kPool0Phys, kPool1Phys);
         return true;
     }
 
@@ -804,7 +780,12 @@ struct DmaArena {
             uintptr_t off = addr - base;
             if (off + n > c.bytes) return 0;
             __asm__ volatile("dsb sy" ::: "memory");
-            mapCount++;
+            uint32_t mc = ++mapCount;
+            if (mc == 1u || mc == 10u || mc == 500u || mc == 1000u || mc == 2000u || mc == 2700u) {
+                wifiLogfImpl(6, "dma-map: #%u pa=0x%llx live=%lluKiB", mc,
+                             static_cast<unsigned long long>(c.pa + off),
+                             static_cast<unsigned long long>(liveBytes >> 10));
+            }
             return c.pa + off;
         }
         return 0;
@@ -1140,7 +1121,7 @@ static uint64_t currentUiFrames() {
     return f;
 }
 
-static void waitForDesktopReady(const CbModemStatus &ms) {
+static bool waitForDesktopReady(const CbModemStatus &ms) {
     uint32_t waitUi = 1;
     PE_parse_boot_argn("cb-wifi-wait-ui", &waitUi, sizeof(waitUi));
     if (waitUi == 0) {
@@ -1151,14 +1132,14 @@ static void waitForDesktopReady(const CbModemStatus &ms) {
         wifiLogfImpl(6, "boot-gate: fixed delay %us (cb-wifi-wait-ui=0)", delaySec);
         updateDiag(0, 0, 0, 0, 0, ms);
         for (uint32_t s = 0; s < delaySec; ++s) IOSleep(1000);
-        return;
+        return true;
     }
 
-    uint32_t waitMax = 60;
+    uint32_t waitMax = 240;
     PE_parse_boot_argn("cb-wifi-wait-max", &waitMax, sizeof(waitMax));
-    if (waitMax < 5) waitMax = 5;
-    if (waitMax > 180) waitMax = 180;
-    uint32_t settleSec = 3;
+    if (waitMax < 10) waitMax = 10;
+    if (waitMax > 300) waitMax = 300;
+    uint32_t settleSec = 5;
     PE_parse_boot_argn("cb-wifi-settle", &settleSec, sizeof(settleSec));
     if (settleSec > 30) settleSec = 30;
 
@@ -1176,12 +1157,18 @@ static void waitForDesktopReady(const CbModemStatus &ms) {
         IOSleep(500);
     }
     uint64_t waitedMs = monoMs() - startMs;
-    wifiLogfImpl(6, "boot-gate: %s after %llums (frames=%llu); settling %us",
-                 uiSeen ? "desktop live" : "timeout fallback",
+    if (!uiSeen) {
+        wifiLogfImpl(4, "boot-gate: timeout after %llums (frames=%llu < 2); aborting wifi to protect boot",
+                     static_cast<unsigned long long>(waitedMs),
+                     static_cast<unsigned long long>(currentUiFrames()));
+        return false;
+    }
+    wifiLogfImpl(6, "boot-gate: desktop live after %llums (frames=%llu); settling %us",
                  static_cast<unsigned long long>(waitedMs),
                  static_cast<unsigned long long>(currentUiFrames()),
                  settleSec);
     for (uint32_t s = 0; s < settleSec; ++s) IOSleep(1000);
+    return true;
 }
 
 static void wifiWorkerThread(void *, wait_result_t) {
@@ -1194,7 +1181,10 @@ static void wifiWorkerThread(void *, wait_result_t) {
 
     loadAndPublishMac();
     CbModemStatus ms{};
-    waitForDesktopReady(ms);
+    if (!waitForDesktopReady(ms)) {
+        updateDiag(0, -10, 0, 0, 0, ms);
+        return;
+    }
 
     uint32_t railsMask = 0;
     int smmuSids = 0, irqsAttached = 0;
@@ -1238,8 +1228,26 @@ static void wifiWorkerThread(void *, wait_result_t) {
     updateDiag(3, 0, railsMask, smmuSids, 0, ms);
     if (maxStage < 3) return;
 
+    // Enable in-kernel QRTR servers BEFORE MPSS boot & nw_wifi_start() so MPSS/WCN3990
+    // immediately receive rmtfs / tqftpserv / pd-mapper responses during early handshake.
+    uint32_t srvFlag = 1;
+    PE_parse_boot_argn("cb-wifi-srv", &srvFlag, sizeof(srvFlag));
+    if (srvFlag != 0) {
+        gRmtfs.glinkTx = cb_modem_glink_tx;
+        gRmtfs.scmAssign = scmAssignMemImpl;
+        gRmtfs.logf = wifiLogfImpl;
+
+        gTqftp.glinkTx = cb_modem_glink_tx;
+        gTqftp.logf = wifiLogfImpl;
+
+        gPdMapper.glinkTx = cb_modem_glink_tx;
+        gPdMapper.logf = wifiLogfImpl;
+
+        gQrtrSrvEnabled = true;
+    }
+
     // Stage 3: Boot MSM8998 MPSS Q6v5 + open SMEM GLINK "IPCRTR"
-    wifiLogfImpl(6, "stage 3: booting MPSS Q6v5 + SMEM GLINK");
+    wifiLogfImpl(6, "stage 3: booting MPSS Q6v5 + SMEM GLINK (qrtr_srv=%u)", gQrtrSrvEnabled ? 1u : 0u);
     CbModemCallbacks mcb = {
         .rpm_send = rpmSendBridge,
         .scm_assign = scmAssignMemImpl,
@@ -1254,8 +1262,8 @@ static void wifiWorkerThread(void *, wait_result_t) {
     wifiLogfImpl(6, "stage 3 ok: MPSS booted glink_open=%u", ms.glink_open);
     if (maxStage < 4) return;
 
-    // Stage 4: Map WCN3990 MMIO + multi-chunk sub-page WC DMA arena + optional CE SPIs
-    wifiLogfImpl(6, "stage 4: mapping WCN3990 MMIO + multi-chunk WC DMA arena");
+    // Stage 4: Map WCN3990 MMIO + zero-VM-impact reserved no-map WC DMA arena + optional CE SPIs
+    wifiLogfImpl(6, "stage 4: mapping WCN3990 MMIO + reserved no-map WC DMA arena");
     if (!mapWin(gWcnMmio, kWcnMmioPa, kWcnMmioSz)) {
         updateDiag(5, -51, railsMask, smmuSids, 0, ms);
         wifiLogfImpl(3, "stage 4 failed: WCN3990 MMIO map @0x%llx", kWcnMmioPa);
@@ -1280,6 +1288,7 @@ static void wifiWorkerThread(void *, wait_result_t) {
         }
     }
     nw_wifi_irq_mode((useIrq && irqsAttached == kCeCount) ? 1 : 0);
+    wifiLogfImpl(6, "stage 4 ok: mmio+dma ready irq_attached=%d", irqsAttached);
     if (maxStage < 5) return;
 
     // Stage 5: Configure SNOC + start Ath10kWifi
@@ -1314,21 +1323,6 @@ static void wifiWorkerThread(void *, wait_result_t) {
         return;
     }
     wifiLogfImpl(6, "stage 5 ok: Ath10kWifi up, entering worker loop");
-
-    uint32_t srvFlag = 1;
-    PE_parse_boot_argn("cb-wifi-srv", &srvFlag, sizeof(srvFlag));
-    gQrtrSrvEnabled = (srvFlag != 0);
-    if (gQrtrSrvEnabled) {
-        gRmtfs.glinkTx = cb_modem_glink_tx;
-        gRmtfs.scmAssign = scmAssignMemImpl;
-        gRmtfs.logf = wifiLogfImpl;
-
-        gTqftp.glinkTx = cb_modem_glink_tx;
-        gTqftp.logf = wifiLogfImpl;
-
-        gPdMapper.glinkTx = cb_modem_glink_tx;
-        gPdMapper.logf = wifiLogfImpl;
-    }
 
     // Stage 6: Steady-state worker loop with sheng-style 2 ms preemption fairness guard
     uint64_t lastDiagMs = 0;
