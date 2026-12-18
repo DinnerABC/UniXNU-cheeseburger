@@ -5,7 +5,7 @@
 // oem_stanvbk, oem_dycnvbk on UFS LUN 0) read-only from flash so MPSS finishes EFS init and boots
 // the WCN3990 WLAN User PD (advertising WLFW 0x45).
 #pragma once
-#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -40,7 +40,8 @@ constexpr uint16_t kMsgRwIovec     = 3u;
 constexpr uint16_t kMsgAllocBuff   = 4u;
 constexpr uint16_t kMsgGetDevError = 5u;
 
-constexpr size_t   kRmtfsMemSize   = 2u * 1024u * 1024u; // 2 MiB contiguous DMA window
+constexpr uint64_t kRmtfsPhys      = 0x94800000ULL; // 2 MiB-aligned no-map slot in unused pil_slpi_region (0x94700000..0x95600000)
+constexpr size_t   kRmtfsMemSize   = 2u * 1024u * 1024u; // 2 MiB contiguous no-map DMA window
 constexpr uint32_t kSectorSize     = 512u;
 
 struct Caller {
@@ -58,7 +59,7 @@ struct Server {
                      const int *dstVmids, const int *dstPerms, unsigned int dstCnt) = nullptr;
     void (*logf)(int lvl, const char *fmt, ...) = nullptr;
 
-    IOBufferMemoryDescriptor *dmaDesc = nullptr;
+    IOMemoryMap *dmaMap = nullptr;
     uint8_t *dmaVa = nullptr;
     uint64_t dmaPa = 0;
     uint64_t dmaOwner = 0;
@@ -131,18 +132,19 @@ struct Server {
 
     bool ensureDma() {
         if (dmaVa && dmaPa && dmaAssigned) return true;
-        if (!dmaDesc) {
-            dmaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-                kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut,
-                kRmtfsMemSize, 0x00000000FFFFF000ULL);
-            if (!dmaDesc || dmaDesc->prepare() != kIOReturnSuccess) {
-                if (logf) logf(3, "rmtfs: DMA alloc failed");
+        if (!dmaMap) {
+            IODeviceMemory *m = IODeviceMemory::withRange(kRmtfsPhys, kRmtfsMemSize);
+            dmaMap = m ? m->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+            OSSafeReleaseNULL(m);
+            if (!dmaMap) {
+                if (logf) logf(3, "rmtfs: no-map DMA window 0x%llx map failed", kRmtfsPhys);
                 return false;
             }
-            dmaVa = static_cast<uint8_t *>(dmaDesc->getBytesNoCopy());
-            dmaPa = dmaDesc->getPhysicalSegment(0, nullptr);
-            if (!dmaVa || !dmaPa) return false;
+            dmaVa = reinterpret_cast<uint8_t *>(dmaMap->getVirtualAddress());
+            dmaPa = kRmtfsPhys;
+            if (!dmaVa) return false;
             memset(dmaVa, 0, kRmtfsMemSize);
+            __asm__ volatile("dsb sy" ::: "memory");
             dmaOwner = (1ULL << 3); // VMID_HLOS
         }
         if (!dmaAssigned && scmAssign) {
@@ -154,7 +156,7 @@ struct Server {
                 return false;
             }
             dmaAssigned = true;
-            if (logf) logf(6, "rmtfs: DMA ready pa=0x%llx sz=0x%zx", dmaPa, kRmtfsMemSize);
+            if (logf) logf(6, "rmtfs: DMA ready pa=0x%llx sz=0x%zx (no-map WC)", dmaPa, kRmtfsMemSize);
         }
         return dmaVa && dmaPa && dmaAssigned;
     }
@@ -392,6 +394,7 @@ struct Server {
                     }
                 }
                 IOFree(blk, 4096);
+                __asm__ volatile("dsb sy" ::: "memory");
             }
         }
         // dir == 1 (write): acknowledge cleanly without modifying flash (read-only EFS protection)
