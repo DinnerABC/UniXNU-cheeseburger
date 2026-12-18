@@ -73,6 +73,15 @@ static void unmapWin(RegWin &w) {
     OSSafeReleaseNULL(w.map);
 }
 
+static inline void flushRange(const void *p, size_t len) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(63);
+    uintptr_t end = reinterpret_cast<uintptr_t>(p) + len;
+    for (; a < end; a += 64)
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static bool writePhysChunked(uint64_t phys, const void *src, size_t len) {
     const uint8_t *p = static_cast<const uint8_t *>(src);
     constexpr size_t kChunk = 0x200000u; // 2 MiB max IODeviceMemory map at a time
@@ -121,15 +130,6 @@ static inline uint32_t rd32(const RegWin &w, uint32_t off) {
 
 static inline void wr32(const RegWin &w, uint32_t off, uint32_t v) {
     w.va[off / 4] = v;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-static inline void flushRange(const void *p, size_t len) {
-    __asm__ volatile("dsb sy" ::: "memory");
-    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(63);
-    uintptr_t end = reinterpret_cast<uintptr_t>(p) + len;
-    for (; a < end; a += 64)
-        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
