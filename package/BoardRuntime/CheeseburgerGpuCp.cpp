@@ -192,12 +192,16 @@ static bool allocBuf(Buf &b,uint32_t bytes){
  if(!b.pa||(b.pa&4095)||span<rounded||!b.va||(b.pa>>36))return false;
  memset(b.va,0,rounded);flush_dcache((vm_offset_t)b.va,rounded,FALSE);return true;
 }
+static inline void gpuDebugSleep(unsigned ms){
+ unsigned slow=0;
+ if(PE_parse_boot_argn("cheeseburger-gpu-slow",&slow,sizeof slow)&&slow)IOSleep(ms);
+}
 static bool mapBuf(Buf &b,uint64_t gva,unsigned &seq){
  b.gva=gva;
  // Log before the call. The five-buffer map is now proven; keep only a short
  // hold so the start phase runs closer to the register-state snapshot.
  IOLog("CB GPU CP map begin: iova=%llx pa=%llx pages=%u seq=%u\n",gva,b.pa,b.bytes/4096,seq);
- IOSleep(2000);
+ gpuDebugSleep(2000);
  int r=cheeseburger_gpu_smmu_map(gva,b.pa,b.bytes/4096);
  IOLog("CB GPU CP map: iova=%llx pa=%llx pages=%u r=%d seq=%u\n",gva,b.pa,b.bytes/4096,r,seq);
  if(r==0)cb_cp[8]|=uint64_t(1)<<seq;
@@ -455,16 +459,16 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
  // The kernel command line is the one fixed buffer both loaders share; record
  // its real length so a later arg can be added without guessing the cutoff.
  { const char *a=PE_boot_args();IOLog("CB GPU args: len=%u\n",a?unsigned(strlen(a)):0xffffffffu); }
- IOSleep(8000); // let one BootLog round persist the state before any map
+ gpuDebugSleep(8000); // let one BootLog round persist the state before any map
  // Persist each map result before the next step: the panel may black here and
  // the run is often returned manually, so a quick all-at-once map could be lost.
- if(!mapBuf(ring,gva,seq)){IOSleep(1000);return;}IOSleep(1000);gva+=ring.bytes;
- if(!mapBuf(pm4,gva,seq)){IOSleep(1000);return;}IOSleep(1000);gva+=pm4.bytes;
- if(!mapBuf(pfp,gva,seq)){IOSleep(1000);return;}IOSleep(1000);gva+=pfp.bytes;
+ if(!mapBuf(ring,gva,seq)){gpuDebugSleep(1000);return;}gpuDebugSleep(1000);gva+=ring.bytes;
+ if(!mapBuf(pm4,gva,seq)){gpuDebugSleep(1000);return;}gpuDebugSleep(1000);gva+=pm4.bytes;
+ if(!mapBuf(pfp,gva,seq)){gpuDebugSleep(1000);return;}gpuDebugSleep(1000);gva+=pfp.bytes;
  cb_cp[25]=ring.gva;cb_cp[26]=pm4.gva;cb_cp[27]=pfp.gva;
  cb_cp[30]=seq;
- if(!mapBuf(gpmu,gva,seq)){IOSleep(1000);return;}IOSleep(1000);gva+=gpmu.bytes;
- if(!mapBuf(fence,gva,seq)){IOSleep(1000);return;}
+ if(!mapBuf(gpmu,gva,seq)){gpuDebugSleep(1000);return;}gpuDebugSleep(1000);gva+=gpmu.bytes;
+ if(!mapBuf(fence,gva,seq)){gpuDebugSleep(1000);return;}
  cb_cp[28]=gpmu.gva;cb_cp[29]=fence.gva;
  cb_cp[30]=seq;cb_cp[0]=0;
  // Hardware walk of the installed tables before any CP write. A matching PAR
@@ -515,7 +519,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
   if(!gMmio)gMmio=new Mmio;
   if(!gEngine&&gMmio)gEngine=new CheeseburgerGpu::Startup<Mmio>(*gMmio);
   if(!gSubmitLock)gSubmitLock=IOLockAlloc();
-  if(!gMmio||!gEngine||!gSubmitLock){cb_cp[38]=13;IOSleep(8000);return;}
+  if(!gMmio||!gEngine||!gSubmitLock){cb_cp[38]=13;gpuDebugSleep(8000);return;}
   gMmio->v=gp.v;
   Mmio &m=*gMmio;
   CheeseburgerGpu::Startup<Mmio> &engine=*gEngine;
@@ -529,19 +533,19 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
   else
    IOLog("CB GPU start: begin ring=%llx pm4=%llx pfp=%llx cx=%x gx=%x gfx=%x\n",
     ring.gva,pm4.gva,pfp.gva,uint32_t(cb_cp[56]),uint32_t(cb_cp[57]),uint32_t(cb_cp[58]));
-  IOSleep(8000);
-  if(start>=2){cb_cp[38]=9;IOSleep(8000);return;}  // log-only: no GPU write
+  gpuDebugSleep(8000);
+  if(start>=2){cb_cp[38]=9;gpuDebugSleep(8000);return;}  // log-only: no GPU write
   // A failed micro-MMU resume leaves the translation pipeline halted; never
   // reach a CP kick in that state. The same applies when the ATOS fallback
   // could not halt or resume the micro-MMU.
-  if((int64_t)cb_smmu[19]<0){cb_cp[38]=7;cb_cp[39]=uint64_t(int64_t(cb_smmu[19]));IOSleep(8000);return;}
+  if((int64_t)cb_smmu[19]<0){cb_cp[38]=7;cb_cp[39]=uint64_t(int64_t(cb_smmu[19]));gpuDebugSleep(8000);return;}
   unsigned atosGate=1;PE_parse_boot_argn("cheeseburger-gpu-atos-gate",&atosGate,sizeof atosGate);
   if(!CheeseburgerGpu::atosMatches((int)(int64_t)cb_cp[110],cb_cp[109],ring.pa)){
    cb_cp[38]=6;cb_cp[39]=cb_cp[110] ? cb_cp[110] : uint64_t(int64_t(-6));
    IOLog("CB GPU: CP start %s by ATOS rc=%lld par=%llx expected=%llx gate=%u\n",
     atosGate?"blocked":"allowed for diagnostic",
     (int64_t)cb_cp[110],cb_cp[109],ring.pa,atosGate);
-   if(atosGate){IOSleep(8000);return;}
+   if(atosGate){gpuDebugSleep(8000);return;}
   }
   // Android a5xx_pm_resume cores first; without them the CP cannot execute
   // even though every RBBM read succeeds. Log before the first write.
@@ -549,7 +553,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
   IOLog("CB GPU power: before rbccu=%x/%x sp=%x/%x after=%x/%x\n",
    uint32_t(cb_cp[83]),uint32_t(cb_cp[84]),uint32_t(cb_cp[85]),uint32_t(cb_cp[86]),
    uint32_t(cb_cp[87]),uint32_t(cb_cp[88]));
-  IOSleep(8000); // let BootLog persist the core-domain result before reset
+  gpuDebugSleep(8000); // let BootLog persist the core-domain result before reset
   unsigned clearTrust=0;
   PE_parse_boot_argn("cheeseburger-gpu-trust-clear",&clearTrust,sizeof clearTrust);
   int rc=engine.reset(rec,clearTrust!=0);
@@ -560,7 +564,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
   IOLog("CB GPU start: reset rc=%d me=%x vbif=%x st=%x ry=%u trust=%x cpcnl=%x\n",rc,
    uint32_t(cb_cp[60]),uint32_t(cb_cp[61]),uint32_t(cb_cp[59]),unsigned(cb_cp[62]),
    uint32_t(cb_cp[48]),uint32_t(cb_cp[49]));
-  IOSleep(8000);
+  gpuDebugSleep(8000);
   if(rc==0){
    // sagit recover(): reset -> mapper -> core blocks -> ME_INIT.
    uint64_t resetPower[6]={0};powerCore(gp,resetPower,true);
@@ -589,7 +593,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
      rc,uint32_t(cb_cp[42]),uint32_t(cb_cp[43]),uint32_t(cb_cp[44]),uint32_t(cb_cp[45]),
      uint32_t(cb_cp[47]),uint32_t(cb_cp[46]),uint32_t(cb_cp[60]),uint32_t(cb_cp[61]),
      uint32_t(cb_cp[93]));
-    IOSleep(8000);
+    gpuDebugSleep(8000);
     return;
    }
    // sagit order: ME_INIT -> GPMU firmware upload -> ZAP. The GPMU command
@@ -603,7 +607,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
    if(!gok){
     cb_cp[38]=11;cb_cp[39]=uint64_t(int32_t(rec.rc));
     IOLog("CB GPU start: GPMU failed rc=%d; engine halted\n",rec.rc);
-    IOSleep(8000);
+    gpuDebugSleep(8000);
     return;
    }
    cb_cp[38]=4;cb_cp[39]=0;
@@ -625,7 +629,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
     engine.abandon(rec);
     cb_cp[38]=8;cb_cp[39]=uint64_t(int32_t(zrc));
     IOLog("CB GPU start: ZAP failed after ME_INIT zrc=%d; engine halted\n",zrc);
-    IOSleep(8000);
+    gpuDebugSleep(8000);
     return;
    }
    // Minimal DMA proof: the CP writes a timestamp into the fence page.
@@ -635,7 +639,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
    if(!fok){
     cb_cp[38]=12;cb_cp[39]=uint64_t(int32_t(rec.rc));
     IOLog("CB GPU start: fence FAILED rc=%d; engine halted\n",rec.rc);
-    IOSleep(8000);
+    gpuDebugSleep(8000);
     return;
    }
    IOLog("CB GPU start: fence OK seq=%x\n",((volatile uint32_t*)fence.va)[1]);
@@ -654,7 +658,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
     cb_cp[127]=uint64_t(uint16_t(uint32_t(crc)))|(uint64_t(fraw)<<16)|(uint64_t(ctl.stage&0xff)<<48);
     IOLog("CB GPU start: userpath fence rc=%d stage=%u seq=2 fence=%x\n",crc,ctl.stage,fraw);
     if(crc){
-     cb_cp[38]=14;cb_cp[39]=uint64_t(int32_t(crc));IOSleep(8000);return;
+     cb_cp[38]=14;cb_cp[39]=uint64_t(int32_t(crc));gpuDebugSleep(8000);return;
     }
     gFenceSeq=2;
    }
@@ -787,7 +791,7 @@ extern "C" void cheeseburger_gpu_cp_probe(void){
     uint32_t(cb_cp[100]),uint32_t(cb_cp[101]),uint32_t(cb_cp[102]),
     uint32_t(cb_cp[103]),uint32_t(cb_cp[104]),uint32_t(cb_cp[106]),uint32_t(cb_cp[105]),cb_cp[108]);
   }
-  IOSleep(8000);
+  gpuDebugSleep(8000);
  }
 }
 
