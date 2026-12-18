@@ -573,6 +573,11 @@ struct DmaArena {
             }
         }
         IOLockUnlock(lock);
+        static bool sOomLogged = false;
+        if (!sOomLogged && &cheeseburger_bootlog_step) {
+            sOomLogged = true;
+            cheeseburger_bootlog_step("wifi-gdma-oom");
+        }
         return nullptr;
     }
 
@@ -599,10 +604,21 @@ struct DmaArena {
         if (off >= kTotalBytes || off + n > kTotalBytes) return 0;
         __asm__ volatile("dsb sy" ::: "memory");
         uint32_t cnt = ++mapCount;
-        if (cnt == 1u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost1");
-        else if (cnt == 2u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost2");
-        else if (cnt == 10u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost10");
-        else if (cnt == 2750u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost-ok");
+        if (&cheeseburger_bootlog_step) {
+            switch (cnt) {
+            case 1u:    cheeseburger_bootlog_step("wifi-ce1-1"); break;
+            case 511u:  cheeseburger_bootlog_step("wifi-ce1-end"); break;
+            case 512u:  cheeseburger_bootlog_step("wifi-ce2-1"); break;
+            case 575u:  cheeseburger_bootlog_step("wifi-ce5-1"); break;
+            case 1086u: cheeseburger_bootlog_step("wifi-ce7-1"); break;
+            case 1087u: cheeseburger_bootlog_step("wifi-ce8-1"); break;
+            case 1214u: cheeseburger_bootlog_step("wifi-ce9-1"); break;
+            case 1725u: cheeseburger_bootlog_step("wifi-ce10-1"); break;
+            case 2236u: cheeseburger_bootlog_step("wifi-ce11-1"); break;
+            case 2746u: cheeseburger_bootlog_step("wifi-rx-done"); break;
+            default: break;
+            }
+        }
         return pa + off;
     }
 
@@ -1052,7 +1068,11 @@ static void wifiWorkerThread(void *, wait_result_t) {
     }
     mapWin(gGicd, kGicdPa, kGicdSz);
 
-    if (&armcpu_spi_attach) {
+    // Default to pure worker-thread CE polling (cb-wifi-irq=0) during bring-up so
+    // WCN3990 level-high CE SPIs cannot lock CPU0 in ArmCpu::interrupt(); opt-in via cb-wifi-irq=1.
+    uint32_t useIrq = 0;
+    PE_parse_boot_argn("cb-wifi-irq", &useIrq, sizeof(useIrq));
+    if (useIrq && &armcpu_spi_attach) {
         for (int i = 0; i < kCeCount; ++i) {
             uint32_t rb = 0; uint64_t route = 0;
             if (armcpu_spi_attach(32u + kCeSpis[i], false, ceIrqHandler,
@@ -1061,7 +1081,7 @@ static void wifiWorkerThread(void *, wait_result_t) {
             }
         }
     }
-    nw_wifi_irq_mode(irqsAttached == kCeCount ? 1 : 0);
+    nw_wifi_irq_mode((useIrq && irqsAttached == kCeCount) ? 1 : 0);
     if (maxStage < 5) return;
 
     // Stage 5: Configure SNOC + start Ath10kWifi
