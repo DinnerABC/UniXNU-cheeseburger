@@ -336,7 +336,10 @@ static void glinkAdvertiseIntents() {
     }
 }
 
-static int glinkStepOnce(void (*rx_cb)(const void *pkt, size_t len)) {
+static uint8_t gGlinkDeliverBuf[16384];
+
+static int glinkStepOnce(uint8_t *rxOut, size_t rxCap, size_t *rxOutLen) {
+    if (rxOutLen) *rxOutLen = 0;
     uint32_t h = 0, t = 0;
     if (!glinkRxCursor(h, t)) return -1;
     uint32_t av = (h >= t) ? (h - t) : (gGlink.rxFifoLen - t + h);
@@ -471,7 +474,10 @@ static int glinkStepOnce(void (*rx_cb)(const void *pkt, size_t len)) {
                 glinkSendCmd(kCmdRxDoneReuse, gGlink.localCid, doneId);
                 gSt.glink_rx_cnt++;
                 glinkConsumeRx(wire);
-                if (rx_cb && pktLen) rx_cb(gGlink.rxAsm, pktLen);
+                if (rxOut && rxOutLen && pktLen && pktLen <= rxCap) {
+                    memcpy(rxOut, gGlink.rxAsm, pktLen);
+                    *rxOutLen = pktLen;
+                }
                 return 1;
             }
         }
@@ -968,7 +974,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     for (unsigned ms = 0; ms < 4000; ms += 5) {
         IOLockLock(gGlinkLock);
         for (int k = 0; k < 16; ++k) {
-            if (glinkStepOnce(nullptr) <= 0) break;
+            if (glinkStepOnce(nullptr, 0, nullptr) <= 0) break;
         }
         if (gGlink.verAck && !sentOpen) {
             sentOpen = true;
@@ -1005,7 +1011,7 @@ int cb_modem_glink_tx(const void *pkt, size_t len) {
         if (attempt == 0 || attempt == 50)
             glinkSendCmd(kCmdIntentReq, gGlink.remoteCid, uint32_t(len));
         for (int k = 0; k < 8; ++k) {
-            if (glinkStepOnce(nullptr) <= 0) break;
+            if (glinkStepOnce(nullptr, 0, nullptr) <= 0) break;
         }
         IOLockUnlock(gGlinkLock);
         IOSleep(2);
@@ -1030,12 +1036,16 @@ int cb_modem_glink_tx(const void *pkt, size_t len) {
 
 void cb_modem_glink_poll(void (*rx_cb)(const void *pkt, size_t len)) {
     if (!gGlink.active || !gGlinkLock) return;
-    IOLockLock(gGlinkLock);
     for (int k = 0; k < 32; ++k) {
-        int r = glinkStepOnce(rx_cb);
+        size_t rxLen = 0;
+        IOLockLock(gGlinkLock);
+        int r = glinkStepOnce(rx_cb ? gGlinkDeliverBuf : nullptr, sizeof(gGlinkDeliverBuf), &rxLen);
+        IOLockUnlock(gGlinkLock);
+        if (rx_cb && rxLen) {
+            rx_cb(gGlinkDeliverBuf, rxLen);
+        }
         if (r <= 0) break;
     }
-    IOLockUnlock(gGlinkLock);
 }
 
 void cb_modem_get_status(struct CbModemStatus *st) {

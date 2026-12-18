@@ -750,7 +750,7 @@ static inline void wifiStep(const char *tag) {
 static void wifiWorkerThread(void *, wait_result_t) {
     // Delay Wi-Fi hardware bring-up until after GPU probe (default 8s) and initial
     // BootLog snapshots complete, so Wi-Fi never blocks GPU init or early telemetry.
-    uint32_t delaySec = 18;
+    uint32_t delaySec = 4;
     PE_parse_boot_argn("cb-wifi-delay", &delaySec, sizeof(delaySec));
     if (delaySec < 1) delaySec = 1;
     if (delaySec > 120) delaySec = 120;
