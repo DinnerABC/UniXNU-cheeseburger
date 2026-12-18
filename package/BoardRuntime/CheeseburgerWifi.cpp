@@ -649,6 +649,7 @@ static void drainPendingIrqs() {
 static CbTqftp::Server gTqftp;
 static CbRmtfs::Server gRmtfs;
 
+static bool gQrtrSrvEnabled = false;
 static uint32_t gRxPktCount = 0;
 
 static void glinkRxBridge(const void *pkt, size_t len) {
@@ -660,8 +661,10 @@ static void glinkRxBridge(const void *pkt, size_t len) {
         snprintf(tag, sizeof(tag), "qrtr-rx-%u-t%u", n, t);
         cheeseburger_bootlog_step(tag);
     }
-    if (gRmtfs.interceptRx(pkt, len)) return;
-    if (gTqftp.interceptRx(pkt, len)) return;
+    if (gQrtrSrvEnabled) {
+        if (gRmtfs.interceptRx(pkt, len)) return;
+        if (gTqftp.interceptRx(pkt, len)) return;
+    }
     nw_qrtr_glink_rx(pkt, len);
 }
 
@@ -896,19 +899,25 @@ static void wifiWorkerThread(void *, wait_result_t) {
     }
     wifiStep("wifi-ath10k-up");
 
-    // Publish in-kernel rmtfs (QRTR service 14) and tqftpserv (QRTR service 4096)
-    // so MPSS mounts EFS (modemst1/2/fsg/fsc), loads image/wlanmdsp.mbn, and advertises WLFW (0x45).
-    gRmtfs.glinkTx = cb_modem_glink_tx;
-    gRmtfs.scmAssign = scmAssignMemImpl;
-    gRmtfs.logf = wifiLogfImpl;
-    gRmtfs.publish();
+    // Gate in-kernel QRTR servers (rmtfs/tqftpserv) behind cb-wifi-srv=1 (default 0)
+    // so cb-wifi=1 stays on the desktop-verified path while we inspect SMEM_SSR_REASON_MSS0.
+    uint32_t srvFlag = 0;
+    PE_parse_boot_argn("cb-wifi-srv", &srvFlag, sizeof(srvFlag));
+    gQrtrSrvEnabled = (srvFlag != 0);
+    if (gQrtrSrvEnabled) {
+        gRmtfs.glinkTx = cb_modem_glink_tx;
+        gRmtfs.scmAssign = scmAssignMemImpl;
+        gRmtfs.logf = wifiLogfImpl;
+        gRmtfs.publish();
 
-    gTqftp.glinkTx = cb_modem_glink_tx;
-    gTqftp.logf = wifiLogfImpl;
-    gTqftp.publish();
+        gTqftp.glinkTx = cb_modem_glink_tx;
+        gTqftp.logf = wifiLogfImpl;
+        gTqftp.publish();
+    }
 
     // Stage 6: Steady-state worker loop (pumps GLINK + CE IRQs + ath10k/mac80211/cfg80211 + starts WifiNet)
     uint64_t lastDiagMs = 0;
+    bool ssrLogged = false;
     for (;;) {
         cb_modem_glink_poll(glinkRxBridge);
         drainPendingIrqs();
@@ -929,6 +938,13 @@ static void wifiWorkerThread(void *, wait_result_t) {
         if (now - lastDiagMs >= 1000) {
             lastDiagMs = now;
             cb_modem_get_status(&ms);
+            if (!ssrLogged) {
+                char ssr[128] = {};
+                if (cb_modem_read_ssr_reason(ssr, sizeof(ssr)) > 0) {
+                    ssrLogged = true;
+                    wifiLogfImpl(4, "modem SMEM421 SSR: %s", ssr);
+                }
+            }
             updateDiag(gNetStarted ? 8 : 7, 0, railsMask, smmuSids, irqsAttached, ms);
         }
 
