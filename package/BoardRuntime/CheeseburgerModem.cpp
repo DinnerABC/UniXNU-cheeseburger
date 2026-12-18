@@ -73,6 +73,46 @@ static void unmapWin(RegWin &w) {
     OSSafeReleaseNULL(w.map);
 }
 
+static bool writePhysChunked(uint64_t phys, const void *src, size_t len) {
+    const uint8_t *p = static_cast<const uint8_t *>(src);
+    constexpr size_t kChunk = 0x200000u; // 2 MiB max IODeviceMemory map at a time
+    while (len) {
+        uint64_t pagePa = phys & ~uint64_t(4095u);
+        size_t pageOff = size_t(phys - pagePa);
+        size_t n = kChunk - pageOff;
+        if (n > len) n = len;
+        uint32_t mapSz = uint32_t((pageOff + n + 4095u) & ~size_t(4095u));
+        RegWin w;
+        if (!mapWin(w, pagePa, mapSz, kIOMapWriteCombineCache)) return false;
+        memcpy(w.bytes() + pageOff, p, n);
+        flushRange(w.bytes() + pageOff, n);
+        unmapWin(w);
+        phys += n;
+        p += n;
+        len -= n;
+    }
+    return true;
+}
+
+static bool zeroPhysChunked(uint64_t phys, size_t len) {
+    constexpr size_t kChunk = 0x200000u;
+    while (len) {
+        uint64_t pagePa = phys & ~uint64_t(4095u);
+        size_t pageOff = size_t(phys - pagePa);
+        size_t n = kChunk - pageOff;
+        if (n > len) n = len;
+        uint32_t mapSz = uint32_t((pageOff + n + 4095u) & ~size_t(4095u));
+        RegWin w;
+        if (!mapWin(w, pagePa, mapSz, kIOMapWriteCombineCache)) return false;
+        memset(w.bytes() + pageOff, 0, n);
+        flushRange(w.bytes() + pageOff, n);
+        unmapWin(w);
+        phys += n;
+        len -= n;
+    }
+    return true;
+}
+
 static inline uint32_t rd32(const RegWin &w, uint32_t off) {
     uint32_t v = w.va[off / 4];
     __asm__ volatile("dmb sy" ::: "memory");
@@ -497,7 +537,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     // 2. Map GCC, AXI, Q6, RMB, SMEM, APCS IPC and enable 6 MSS clocks
     gSt.stage = 2;
     mdmStep("mdm-s2-clk");
-    RegWin gcc, axi, q6, rmb, mbaWin, modemWin;
+    RegWin gcc, axi, q6, rmb;
     if (!mapWin(gcc, kGccBase, kGccSize) ||
         !mapWin(axi, kAxiBase, kAxiSize) ||
         !mapWin(q6, kQ6Base, kQ6Size) ||
@@ -569,45 +609,65 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     // 4. Mount UFS LUN 4 "modem" FAT16 partition (wait up to 8s for NativeUfs)
     gSt.stage = 4;
     mdmStep("mdm-s4-fat");
-    CbModemFat::Reader fat;
+    CbModemFat::Reader *fat = static_cast<CbModemFat::Reader *>(IOMalloc(sizeof(CbModemFat::Reader)));
+    if (!fat) {
+        gSt.err = -103;
+        if (st) *st = gSt;
+        return gSt.err;
+    }
+    memset(fat, 0, sizeof(CbModemFat::Reader));
     bool mounted = false;
     for (unsigned waited = 0; waited < 8000; waited += 100) {
-        if (native_ufs_lun_last_block(4) != 0 && fat.mount(4)) {
+        if (native_ufs_lun_last_block(4) != 0 && fat->mount(4)) {
             mounted = true;
             break;
         }
         IOSleep(100);
     }
     if (!mounted) {
+        IOFree(fat, sizeof(CbModemFat::Reader));
         gSt.err = -104;
         log(3, "modem: UFS LUN 4 modem FAT mount failed");
         if (st) *st = gSt;
         return gSt.err;
     }
+    mdmStep("mdm-s4-mnt");
 
-    if (!mapWin(mbaWin, kMbaPhys, kMbaSize, kIOMapDefaultCache) ||
-        !mapWin(modemWin, kModemPhys, kModemSize, kIOMapDefaultCache)) {
+    // Load mba.mbn via heap buffer, then copy into 0x94500000 in <=2 MiB WC chunks
+    uint8_t *mbaBuf = static_cast<uint8_t *>(IOMalloc(kMbaSize));
+    if (!mbaBuf) {
+        IOFree(fat, sizeof(CbModemFat::Reader));
         gSt.err = -105;
-        log(3, "modem: reserved RAM map failed");
         if (st) *st = gSt;
         return gSt.err;
     }
-
-    // Load mba.mbn into 0x94500000
     size_t mbaLen = 0;
-    if (!fat.readFile("image", "mba.mbn", mbaWin.bytes(), kMbaSize, &mbaLen) || !mbaLen) {
+    if (!fat->readFile("image", "mba.mbn", mbaBuf, kMbaSize, &mbaLen) || !mbaLen) {
+        IOFree(mbaBuf, kMbaSize);
+        IOFree(fat, sizeof(CbModemFat::Reader));
         gSt.err = -106;
         log(3, "modem: failed to read image/mba.mbn");
         if (st) *st = gSt;
         return gSt.err;
     }
-    if (mbaLen < kMbaSize) memset(mbaWin.bytes() + mbaLen, 0, kMbaSize - mbaLen);
-    flushRange(mbaWin.bytes(), kMbaSize);
+    if (mbaLen < kMbaSize) memset(mbaBuf + mbaLen, 0, kMbaSize - mbaLen);
+    mdmStep("mdm-s4-mba");
+    bool mbaWritten = writePhysChunked(kMbaPhys, mbaBuf, kMbaSize);
+    IOFree(mbaBuf, kMbaSize);
+    if (!mbaWritten) {
+        IOFree(fat, sizeof(CbModemFat::Reader));
+        gSt.err = -105;
+        log(3, "modem: MBA reserved RAM write failed");
+        if (st) *st = gSt;
+        return gSt.err;
+    }
+    mdmStep("mdm-s4-mdt");
 
     // Allocate 64 KiB physically contiguous <4GiB buffer for modem.mdt metadata
     IOBufferMemoryDescriptor *metaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut, 65536, 0x00000000FFFFF000ULL);
     if (!metaDesc || metaDesc->prepare() != kIOReturnSuccess) {
+        IOFree(fat, sizeof(CbModemFat::Reader));
         gSt.err = -107;
         if (st) *st = gSt;
         return gSt.err;
@@ -615,8 +675,9 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     uint8_t *metaVa = static_cast<uint8_t *>(metaDesc->getBytesNoCopy());
     uint64_t metaPa = metaDesc->getPhysicalSegment(0, nullptr);
     size_t mdtLen = 0;
-    if (!fat.readFile("image", "modem.mdt", metaVa, 65536, &mdtLen) || mdtLen < 52 ||
+    if (!fat->readFile("image", "modem.mdt", metaVa, 65536, &mdtLen) || mdtLen < 52 ||
         memcmp(metaVa, "\x7f""ELF", 4) != 0) {
+        IOFree(fat, sizeof(CbModemFat::Reader));
         gSt.err = -108;
         log(3, "modem: failed to read image/modem.mdt (len=%zu)", mdtLen);
         if (st) *st = gSt;
@@ -624,7 +685,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     }
     // Keep a private copy of modem.mdt for ELF segment parsing while metaBuf is assigned to MSS
     uint8_t *mdtCopy = static_cast<uint8_t *>(IOMalloc(mdtLen));
-    if (!mdtCopy) { gSt.err = -109; if (st) *st = gSt; return gSt.err; }
+    if (!mdtCopy) { IOFree(fat, sizeof(CbModemFat::Reader)); gSt.err = -109; if (st) *st = gSt; return gSt.err; }
     memcpy(mdtCopy, metaVa, mdtLen);
     flushRange(metaVa, 65536);
 
@@ -639,9 +700,11 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         gSt.err = -110;
         log(3, "modem: SCM MP_ASSIGN mba/modem->MSS failed");
         IOFree(mdtCopy, mdtLen);
+        IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
+    mdmStep("mdm-s5-scm");
 
     wr32(gcc, 0x79000, 0); // deassert GCC_MSS_RESTART
     IODelay(100);
@@ -683,9 +746,11 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         gSt.err = -111;
         log(3, "modem: PBL failed status=%u", gSt.pbl_status);
         IOFree(mdtCopy, mdtLen);
+        IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
+    mdmStep("mdm-s5-pbl");
 
     // Wait MBAStatus == 1 or 2 (up to 5s)
     bool mbaOk = false;
@@ -700,6 +765,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         gSt.err = -112;
         log(3, "modem: MBA boot failed status=0x%x", gSt.mba_status);
         IOFree(mdtCopy, mdtLen);
+        IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
@@ -709,6 +775,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     if (scmAssignSingle(metaPa, 65536, metaOwner, kVmidMss) != 0) {
         gSt.err = -113;
         IOFree(mdtCopy, mdtLen);
+        IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
@@ -730,16 +797,19 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         gSt.err = -114;
         log(3, "modem: metadata auth failed status=0x%x", gSt.mba_status);
         IOFree(mdtCopy, mdtLen);
+        IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
 
     // 7. Reclaim modem -> HLOS -> Shared(HLOS+MSS) and load ELF32 PT_LOAD segments
     gSt.stage = 7;
+    mdmStep("mdm-s7-elf");
     if (scmAssignSingle(kModemPhys, kModemSize, modemOwner, kVmidHlos) != 0 ||
         scmAssignShared(kModemPhys, kModemSize, modemOwner) != 0) {
         gSt.err = -115;
         IOFree(mdtCopy, mdtLen);
+        IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
@@ -768,24 +838,34 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
             gSt.err = -116;
             log(3, "modem: seg %u out of range off=0x%x memsz=0x%x", i, off, memsz);
             IOFree(mdtCopy, mdtLen);
+            IOFree(fat, sizeof(CbModemFat::Reader));
             if (st) *st = gSt;
             return gSt.err;
         }
-        uint8_t *dst = modemWin.bytes() + off;
         if (filesz > 0) {
             char fname[24];
             snprintf(fname, sizeof(fname), "modem.b%02u", i);
+            uint8_t *segBuf = static_cast<uint8_t *>(IOMalloc(filesz));
             size_t got = 0;
-            if (!fat.readFile("image", fname, dst, filesz, &got) || got < filesz) {
+            bool ok = segBuf && fat->readFile("image", fname, segBuf, filesz, &got) && got >= filesz &&
+                      writePhysChunked(kModemPhys + off, segBuf, filesz);
+            if (segBuf) IOFree(segBuf, filesz);
+            if (!ok) {
                 gSt.err = -117;
-                log(3, "modem: failed reading image/%s (got=%zu want=%u)", fname, got, filesz);
+                log(3, "modem: failed loading image/%s (got=%zu want=%u)", fname, got, filesz);
                 IOFree(mdtCopy, mdtLen);
+                IOFree(fat, sizeof(CbModemFat::Reader));
                 if (st) *st = gSt;
                 return gSt.err;
             }
         }
-        if (memsz > filesz) memset(dst + filesz, 0, memsz - filesz);
-        flushRange(dst, memsz);
+        if (memsz > filesz && !zeroPhysChunked(kModemPhys + off + filesz, memsz - filesz)) {
+            gSt.err = -117;
+            IOFree(mdtCopy, mdtLen);
+            IOFree(fat, sizeof(CbModemFat::Reader));
+            if (st) *st = gSt;
+            return gSt.err;
+        }
         if (cumulative == 0) {
             wr32(rmb, 0x14, uint32_t(kModemPhys)); // CodeStart
             wr32(rmb, 0x08, 2);                    // Command = load
@@ -804,9 +884,11 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         gSt.segs_loaded++;
     }
     IOFree(mdtCopy, mdtLen);
+    IOFree(fat, sizeof(CbModemFat::Reader));
 
     // 8. Assign modem to sole MSS and wait MBA authentication == 4
     gSt.stage = 8;
+    mdmStep("mdm-s8-auth");
     if (scmAssignSingle(kModemPhys, kModemSize, modemOwner, kVmidMss) != 0) {
         gSt.err = -119;
         if (st) *st = gSt;
@@ -820,8 +902,6 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         if (mv == 4) { authOk = true; break; }
         IOSleep(1);
     }
-    unmapWin(mbaWin);
-    unmapWin(modemWin);
     unmapWin(gcc);
     unmapWin(axi);
     unmapWin(q6);
