@@ -251,7 +251,8 @@ static int snocScmAssignBridge(uint64_t memAddr, size_t memSz, uint64_t *srcvm,
         perms[i] = newvm[i].perm;
     }
     int rc = scmAssignMemImpl(memAddr, memSz, srcvm, vmids, perms, dstCnt);
-    if (rc) wifiLogfImpl(3, "snoc: scm_assign(0x%llx, 0x%zx) -> %d", memAddr, memSz, rc);
+    wifiLogfImpl(rc ? 3 : 6, "snoc: scm_assign(0x%llx, 0x%zx, cnt=%u vm=%d/%d/%d) -> %d",
+                 memAddr, memSz, dstCnt, vmids[0], vmids[1], vmids[2], rc);
     return rc;
 }
 
@@ -666,9 +667,27 @@ static CbPdMapper::Server gPdMapper;
 static bool gQrtrSrvEnabled = false;
 static uint32_t gRxPktCount = 0;
 
+static void traceWlfwQmi(const char *dir, const uint8_t *b, size_t len) {
+    if (!b || len < 39 || b[0] != 1) return;
+    uint32_t t = le32(b + 4), sp = le32(b + 12), psz = le32(b + 20), dp = le32(b + 28);
+    if (t != 1u || (sp != 0x4000u && dp != 0x4000u) || 32u + psz > len || psz < 7) return;
+    const uint8_t *q = b + 32;
+    uint8_t qt = q[0];
+    uint16_t txn = uint16_t(q[1]) | (uint16_t(q[2]) << 8);
+    uint16_t mid = uint16_t(q[3]) | (uint16_t(q[4]) << 8);
+    uint16_t tl  = uint16_t(q[5]) | (uint16_t(q[6]) << 8);
+    uint16_t res = 0xffffu, err = 0xffffu;
+    if (7u + tl <= psz && tl >= 7 && q[7] == 2u) {
+        res = uint16_t(q[10]) | (uint16_t(q[11]) << 8);
+        err = uint16_t(q[12]) | (uint16_t(q[13]) << 8);
+    }
+    wifiLogfImpl(6, "wlfw-%s: qt=%u mid=0x%x txn=%u len=%u res=%u err=%u", dir, qt, mid, txn, tl, res, err);
+}
+
 static void glinkRxBridge(const void *pkt, size_t len) {
     uint32_t n = ++gRxPktCount;
     const uint8_t *b = static_cast<const uint8_t *>(pkt);
+    traceWlfwQmi("rx", b, len);
     if (n >= 4 && n <= 8 && &cheeseburger_bootlog_step) {
         char tag[32];
         uint32_t t = (b && len >= 8) ? (b[0] == 1 ? b[4] : b[1]) : 0;
@@ -704,6 +723,7 @@ static int glinkTxBridge(void *, const void *pkt, size_t len) {
     // nw_qrtr.c sends QRTR_TYPE_RESUME_TX (type=7) to the peer data port instead of QRTR_PORT_CTRL (0xfffffffe).
     // MSM8998 MPSS drops RESUME_TX unless both src_port and dst_port are 0xfffffffe, stalling WLFW after CAP_RESP!
     const uint8_t *b = static_cast<const uint8_t *>(pkt);
+    traceWlfwQmi("tx", b, len);
     if (b && len >= 52 && len <= 64 && b[0] == 1 && le32(b + 4) == 7u) {
         uint8_t fix[64];
         memcpy(fix, b, len);
