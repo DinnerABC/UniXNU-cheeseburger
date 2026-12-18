@@ -235,8 +235,48 @@ public:
             return false;
         if (outBytes) *outBytes = fileSz;
         if (fileSz > maxBytes) return false;
-        if (fileSz == 0) return true;
+        return readClusterChain(fileClus, fileSz, dst);
+    }
 
+    // Multi-level subdirectory path reader (e.g. "image/modem_pr/mcfg/configs/mcfg_hw/mbn_hw.dig")
+    bool readPath(const char *relPath, void *dst, size_t maxBytes, size_t *outBytes) {
+        if (!ready || !relPath || !relPath[0] || !dst) return false;
+        while (*relPath == '/') ++relPath;
+        if (!*relPath) return false;
+        uint32_t dirClus = rootClus;
+        bool dirRoot16 = !isFat32;
+        const char *p = relPath;
+        for (unsigned depth = 0; depth < 16 && *p; ++depth) {
+            const char *slash = strchr(p, '/');
+            char seg[64] = {};
+            size_t slen = slash ? size_t(slash - p) : strlen(p);
+            if (!slen || slen >= sizeof(seg)) return false;
+            memcpy(seg, p, slen);
+            seg[slen] = 0;
+            uint32_t clus = 0, sz = 0;
+            bool isDir = false;
+            if (!findInDir(dirClus, dirRoot16, seg, clus, sz, isDir))
+                return false;
+            if (slash) {
+                if (!isDir) return false;
+                dirClus = clus;
+                dirRoot16 = false;
+                p = slash + 1;
+                while (*p == '/') ++p;
+                if (!*p) return false;
+            } else {
+                if (isDir) return false;
+                if (outBytes) *outBytes = sz;
+                if (sz > maxBytes) return false;
+                return readClusterChain(clus, sz, dst);
+            }
+        }
+        return false;
+    }
+
+private:
+    bool readClusterChain(uint32_t fileClus, uint32_t fileSz, void *dst) {
+        if (fileSz == 0) return true;
         uint32_t clusBytes = spc * bps;
         uint8_t *out = static_cast<uint8_t *>(dst);
         size_t rem = fileSz;

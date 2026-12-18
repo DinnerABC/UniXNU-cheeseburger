@@ -49,11 +49,63 @@ struct Server {
     bool active = false;
     char curName[64] = {};
 
+    // In-memory /readwrite/ store (so WRQ->RRQ round-trips like server_check.txt & mcfg.tmp succeed)
+    struct RwFile {
+        bool used = false;
+        char path[96] = {};
+        uint8_t data[4096] = {};
+        size_t len = 0;
+    };
+    RwFile rwFiles[4] = {};
+    int wrqSlot = -1;
+    uint32_t wrqNode = 0;
+    uint32_t wrqPort = 0;
+    uint32_t wrqBlk = 512;
+
     // Telemetry counters
     uint32_t pubCnt = 0;
     uint32_t rrqCnt = 0;
     uint32_t doneCnt = 0;
     uint32_t errCnt = 0;
+
+    int findRwFile(const char *path) const {
+        for (int i = 0; i < 4; ++i) {
+            if (rwFiles[i].used && strcmp(rwFiles[i].path, path) == 0) return i;
+        }
+        return -1;
+    }
+
+    int allocRwFile(const char *path) {
+        int idx = findRwFile(path);
+        if (idx >= 0) { rwFiles[idx].len = 0; return idx; }
+        for (int i = 0; i < 4; ++i) {
+            if (!rwFiles[i].used) {
+                rwFiles[i].used = true;
+                snprintf(rwFiles[i].path, sizeof(rwFiles[i].path), "%s", path);
+                rwFiles[i].len = 0;
+                return i;
+            }
+        }
+        // Overwrite oldest slot 0 if full
+        rwFiles[0].used = true;
+        snprintf(rwFiles[0].path, sizeof(rwFiles[0].path), "%s", path);
+        rwFiles[0].len = 0;
+        return 0;
+    }
+
+    static const char *stripReadonlyPrefix(const char *path) {
+        static const char *const kPrefixes[] = {
+            "/readonly/firmware/",
+            "/readonly/vendor/firmware_mnt/",
+            "/readonly/vendor/firmware/",
+            "/readonly/",
+        };
+        for (const char *pfx : kPrefixes) {
+            size_t n = strlen(pfx);
+            if (strncmp(path, pfx, n) == 0) return path + n;
+        }
+        return nullptr;
+    }
 
     static inline uint16_t rd16le(const uint8_t *p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
     static inline uint32_t rd32le(const uint8_t *p) {
@@ -212,27 +264,42 @@ struct Server {
             }
         }
 
-        // Extract basename (e.g. "/readonly/firmware/image/wlanmdsp.mbn" -> "wlanmdsp.mbn")
         const char *base = strrchr(path, '/');
         base = base ? base + 1 : path;
         if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("tftp-rx-rrq");
-        if (logf) logf(6, "tqftp: RRQ '%s' (base='%s') blk=%u from %u:%x", path, base, reqBlk, sn, sp);
+        if (logf) logf(6, "tqftp: RRQ '%s' blk=%u from %u:%x", path, reqBlk, sn, sp);
 
-        // Serve from UFS LUN 4 modem FAT16 image/<base>
         closeTransfer();
-        if (!ensureFat()) {
-            sendError(sn, sp, kTqftpPort, 1, "fat not ready");
-            return;
-        }
-        // Single 4 MiB buffer (wlanmdsp.mbn is 3.2 MiB) — avoid 8 MiB allocation + double-copy
+        // Single 4 MiB buffer (wlanmdsp.mbn is 3.2 MiB)
         constexpr size_t kMaxFile = 4u * 1024u * 1024u;
         uint8_t *tmp = static_cast<uint8_t *>(IOMalloc(kMaxFile));
         if (!tmp) { sendError(sn, sp, kTqftpPort, 3, "oom"); return; }
         size_t got = 0;
-        bool ok = fat->readFile("image", base, tmp, kMaxFile, &got);
-        if (!ok || !got) {
+        bool ok = false;
+        // 1. Check in-memory /readwrite/ store first
+        int rwIdx = findRwFile(path);
+        if (rwIdx >= 0) {
+            got = rwFiles[rwIdx].len;
+            if (got) memcpy(tmp, rwFiles[rwIdx].data, got);
+            ok = true;
+        } else if (ensureFat()) {
+            // 2. Translate /readonly/... path and walk FAT16 subdirectories (e.g. image/modem_pr/...)
+            const char *rel = stripReadonlyPrefix(path);
+            if (rel && rel[0]) {
+                ok = fat->readPath(rel, tmp, kMaxFile, &got);
+                if (!ok && strncmp(rel, "image/", 6) != 0) {
+                    char alt[160];
+                    snprintf(alt, sizeof(alt), "image/%s", rel);
+                    ok = fat->readPath(alt, tmp, kMaxFile, &got);
+                }
+            }
+            if (!ok) {
+                ok = fat->readFile("image", base, tmp, kMaxFile, &got);
+            }
+        }
+        if (!ok) {
             IOFree(tmp, kMaxFile);
-            if (logf) logf(4, "tqftp: not found image/%s", base);
+            if (logf) logf(4, "tqftp: not found '%s'", path);
             sendError(sn, sp, kTqftpPort, 1, "File not found");
             return;
         }
@@ -250,7 +317,7 @@ struct Server {
         blkSize = reqBlk;
         active = true;
         snprintf(curName, sizeof(curName), "%s", base);
-        if (logf) logf(6, "tqftp: loaded image/%s (%zu B, slice=%zu@%zu), blk=%u", base, got, sliceLen, sliceOff, blkSize);
+        if (logf) logf(6, "tqftp: loaded '%s' (%zu B, slice=%zu@%zu), blk=%u", base, got, sliceLen, sliceOff, blkSize);
 
         if (wantBlk || wantTsize || wantWsize || wantTimeout || wantRsize || wantSeek) {
             uint8_t oack[192] = {};
@@ -353,7 +420,11 @@ struct Server {
                     wantWsize = true;
                 }
             }
-            if (logf) logf(6, "tqftp: WRQ '%s' accepted (sink) blk=%u from %u:%x", path, reqBlk, sn, sp);
+            wrqSlot = allocRwFile(path);
+            wrqNode = sn;
+            wrqPort = sp;
+            wrqBlk = reqBlk;
+            if (logf) logf(6, "tqftp: WRQ '%s' accepted (ram#%d) blk=%u from %u:%x", path, wrqSlot, reqBlk, sn, sp);
             if (wantBlk || wantTimeout || wantTsize || wantWsize) {
                 uint8_t oack[160] = {};
                 put16be(oack + 0, 6u); // TFTP OACK
@@ -378,13 +449,26 @@ struct Server {
                 put16be(ack + 2, 0u); // block 0
                 sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, ack, sizeof(ack));
             }
-        } else if (op == 3u && psz >= 4) { // DATA (for WRQ sink): ACK every block immediately
+        } else if (op == 3u && psz >= 4) { // DATA (for WRQ): store in RAM slot and ACK
             uint16_t blk = rd16be(pl + 2);
+            size_t dlen = psz - 4u;
+            if (wrqSlot >= 0 && sn == wrqNode && sp == wrqPort && blk >= 1u) {
+                size_t off = size_t(blk - 1u) * wrqBlk;
+                if (off < sizeof(rwFiles[wrqSlot].data)) {
+                    size_t cp = dlen;
+                    if (off + cp > sizeof(rwFiles[wrqSlot].data)) cp = sizeof(rwFiles[wrqSlot].data) - off;
+                    if (cp) memcpy(rwFiles[wrqSlot].data + off, pl + 4, cp);
+                    if (off + cp > rwFiles[wrqSlot].len) rwFiles[wrqSlot].len = off + cp;
+                }
+            }
             uint8_t ack[4] = {};
             put16be(ack + 0, 4u); // TFTP ACK
             put16be(ack + 2, blk);
             sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, ack, sizeof(ack));
-            if (psz < 4u + 512u) doneCnt++;
+            if (dlen < wrqBlk) {
+                doneCnt++;
+                wrqSlot = -1;
+            }
         } else if (op == 4u && psz >= 4) { // ACK
             uint16_t ackBlk = rd16be(pl + 2);
             if (active && sn == peerNode && sp == peerPort) {
