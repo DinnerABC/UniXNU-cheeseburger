@@ -24,6 +24,7 @@ struct CbModemStatus {
     uint32_t glink_open;
     uint32_t glink_tx_cnt;
     uint32_t glink_rx_cnt;
+    uint32_t smp2p_bits;
 };
 
 int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbModemStatus *st);
