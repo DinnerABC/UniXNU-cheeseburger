@@ -122,10 +122,53 @@ static inline void ktime_get_real_ts64(struct timespec64 *ts) {
 #undef of_property_read_bool
 static inline bool of_property_read_bool(const struct device_node *np, const char *propname) {
     (void)np;
-    if (propname && strcmp(propname, "qcom,snoc-host-cap-8bit-quirk") == 0)
+    if (!propname)
+        return false;
+    if (strcmp(propname, "qcom,snoc-host-cap-8bit-quirk") == 0)
+        return true;
+    /* MSM8998 WCN3990 firmware never sends QMI_WLFW_MSA_READY_IND_V01; matches mainline msm8998.dtsi */
+    if (strcmp(propname, "qcom,no-msa-ready-indicator") == 0)
         return true;
     return false;
 }
+
+/* Expand Linux "%pV" (struct va_format *) used by ath10k_info/err/warn/dbg */
+static inline void ath10k_compat_dev_log(int level, const char *fmt, ...) {
+    char buf[224];
+    va_list ap;
+    va_start(ap, fmt);
+    if (fmt && strcmp(fmt, "%pV") == 0) {
+        const struct va_format *vaf = va_arg(ap, const struct va_format *);
+        if (vaf && vaf->fmt && vaf->va) {
+            va_list cp;
+            va_copy(cp, *vaf->va);
+            vsnprintf(buf, sizeof(buf), vaf->fmt, cp);
+            va_end(cp);
+        } else {
+            buf[0] = '\0';
+        }
+    } else if (fmt) {
+        vsnprintf(buf, sizeof(buf), fmt, ap);
+    } else {
+        buf[0] = '\0';
+    }
+    va_end(ap);
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+        buf[--len] = '\0';
+    if (len > 0)
+        lx_log(level, "%s", buf);
+}
+#undef dev_err
+#define dev_err(dev, fmt, ...) do { (void)(dev); ath10k_compat_dev_log(3, fmt, ##__VA_ARGS__); } while (0)
+#undef dev_warn
+#define dev_warn(dev, fmt, ...) do { (void)(dev); ath10k_compat_dev_log(4, fmt, ##__VA_ARGS__); } while (0)
+#undef dev_warn_ratelimited
+#define dev_warn_ratelimited(dev, fmt, ...) do { (void)(dev); ath10k_compat_dev_log(4, fmt, ##__VA_ARGS__); } while (0)
+#undef dev_info
+#define dev_info(dev, fmt, ...) do { (void)(dev); ath10k_compat_dev_log(6, fmt, ##__VA_ARGS__); } while (0)
+#undef dev_printk
+#define dev_printk(lvl, dev, fmt, ...) do { (void)(lvl); (void)(dev); ath10k_compat_dev_log(7, fmt, ##__VA_ARGS__); } while (0)
 
 static inline int of_property_read_u8(const struct device_node *np, const char *propname, u8 *out) {
     (void)np; (void)propname; (void)out; return -ENOENT;

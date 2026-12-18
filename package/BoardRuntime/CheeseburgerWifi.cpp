@@ -622,10 +622,36 @@ static void loadChosenMac() {
              gBoardMac[3], gBoardMac[4], gBoardMac[5]);
 }
 
+// Mainline ath10k API 5 metadata-only descriptor for WCN3990 SNOC (actual FW is wlanmdsp.mbn via PIL/TFTP):
+// Magic "QCA-ATH10K\0" (padded to 12B) + IEs: FW_VERSION, FEATURES (NON_BMI | MGMT_TX_BY_REF | SINGLE_CHAN_INFO),
+// WMI_OP_VERSION=TLV (4), HTT_OP_VERSION=TLV (3).
+static const uint8_t kWcn3990Fw5Meta[84] = {
+    // Magic "QCA-ATH10K\0" + 1 pad byte (12 B)
+    'Q','C','A','-','A','T','H','1','0','K', 0x00, 0x00,
+    // IE 0: ATH10K_FW_IE_FW_VERSION (id=0, len=28)
+    0x00,0x00,0x00,0x00, 0x1c,0x00,0x00,0x00,
+    'W','L','A','N','.','H','L','.','1','.','0','-','W','C','N','3',
+    '9','9','0','-','M','S','M','8','9','9','8', 0x00,
+    // IE 2: ATH10K_FW_IE_FEATURES (id=2, len=4): bits 18|19|20 = 0x001c0000
+    0x02,0x00,0x00,0x00, 0x04,0x00,0x00,0x00,
+    0x00,0x00,0x1c,0x00,
+    // IE 5: ATH10K_FW_IE_WMI_OP_VERSION (id=5, len=4): ATH10K_FW_WMI_OP_VERSION_TLV = 4
+    0x05,0x00,0x00,0x00, 0x04,0x00,0x00,0x00,
+    0x04,0x00,0x00,0x00,
+    // IE 6: ATH10K_FW_IE_HTT_OP_VERSION (id=6, len=4): ATH10K_FW_HTT_OP_VERSION_TLV = 3
+    0x06,0x00,0x00,0x00, 0x04,0x00,0x00,0x00,
+    0x03,0x00,0x00,0x00,
+};
+
 static int platFwGet(const char *name, const uint8_t **data, size_t *size) {
     if (!name || !data || !size) return -22;
     const char *base = strrchr(name, '/');
     base = base ? base + 1 : name;
+    if (strcmp(base, "firmware-5.bin") == 0) {
+        *data = kWcn3990Fw5Meta;
+        *size = sizeof(kWcn3990Fw5Meta);
+        return 0;
+    }
     if (strcmp(base, "board.bin") == 0 || strcmp(base, "bdwlan.bin") == 0) {
         *data = cb_wifi_bdwlan;
         *size = cb_wifi_bdwlan_size;
