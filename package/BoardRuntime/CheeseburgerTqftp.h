@@ -325,16 +325,66 @@ struct Server {
         uint16_t op = rd16be(pl);
         if (op == 1u) { // RRQ
             handleRrq(sn, sp, pl, psz);
-        } else if (op == 2u) { // WRQ (unsupported on read-only modem FAT)
-            char wpath[96] = {};
-            if (psz > 2) {
-                size_t n = strnlen(reinterpret_cast<const char *>(pl + 2), psz - 2);
-                if (n >= sizeof(wpath)) n = sizeof(wpath) - 1;
-                memcpy(wpath, pl + 2, n);
-                wpath[n] = 0;
+        } else if (op == 2u) { // WRQ: accept in-memory sink (required for /readwrite/server_check.txt!)
+            size_t pos = 2;
+            const char *path = (pos < psz) ? reinterpret_cast<const char *>(pl + pos) : "";
+            size_t plen = (pos < psz) ? strnlen(path, psz - pos) : 0;
+            pos += plen + 1;
+            if (pos < psz) pos += strnlen(reinterpret_cast<const char *>(pl + pos), psz - pos) + 1;
+
+            uint32_t reqBlk = 512, reqTimeout = 1000, reqTsize = 0;
+            bool wantBlk = false, wantTimeout = false, wantTsize = false, wantWsize = false;
+            while (pos < psz) {
+                const char *opt = reinterpret_cast<const char *>(pl + pos);
+                size_t olen = strnlen(opt, psz - pos);
+                pos += olen + 1;
+                if (!olen || pos >= psz) break;
+                const char *val = reinterpret_cast<const char *>(pl + pos);
+                size_t vlen = strnlen(val, psz - pos);
+                pos += vlen + 1;
+                if (eqNoCase(opt, "blksize")) {
+                    uint32_t b = parseU32(val);
+                    if (b >= 64) { reqBlk = b > 4096u ? 4096u : b; wantBlk = true; }
+                } else if (eqNoCase(opt, "timeoutms")) {
+                    reqTimeout = parseU32(val); wantTimeout = true;
+                } else if (eqNoCase(opt, "tsize")) {
+                    reqTsize = parseU32(val); wantTsize = true;
+                } else if (eqNoCase(opt, "wsize")) {
+                    wantWsize = true;
+                }
             }
-            if (logf) logf(6, "tqftp: WRQ '%s' refused from %u:%x", wpath, sn, sp);
-            sendError(sn, sp, dp, 2, "Read-only");
+            if (logf) logf(6, "tqftp: WRQ '%s' accepted (sink) blk=%u from %u:%x", path, reqBlk, sn, sp);
+            if (wantBlk || wantTimeout || wantTsize || wantWsize) {
+                uint8_t oack[160] = {};
+                put16be(oack + 0, 6u); // TFTP OACK
+                size_t o = 2;
+                auto addOpt = [&](const char *k, uint32_t v) {
+                    char num[16];
+                    snprintf(num, sizeof(num), "%u", v);
+                    size_t kl = strlen(k) + 1, vl = strlen(num) + 1;
+                    if (o + kl + vl <= sizeof(oack)) {
+                        memcpy(oack + o, k, kl); o += kl;
+                        memcpy(oack + o, num, vl); o += vl;
+                    }
+                };
+                if (wantBlk) addOpt("blksize", reqBlk);
+                if (wantTimeout) addOpt("timeoutms", reqTimeout);
+                if (wantTsize) addOpt("tsize", reqTsize);
+                if (wantWsize) addOpt("wsize", 1u);
+                sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, oack, o);
+            } else {
+                uint8_t ack[4] = {};
+                put16be(ack + 0, 4u); // TFTP ACK
+                put16be(ack + 2, 0u); // block 0
+                sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, ack, sizeof(ack));
+            }
+        } else if (op == 3u && psz >= 4) { // DATA (for WRQ sink): ACK every block immediately
+            uint16_t blk = rd16be(pl + 2);
+            uint8_t ack[4] = {};
+            put16be(ack + 0, 4u); // TFTP ACK
+            put16be(ack + 2, blk);
+            sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, ack, sizeof(ack));
+            if (psz < 4u + 512u) doneCnt++;
         } else if (op == 4u && psz >= 4) { // ACK
             uint16_t ackBlk = rd16be(pl + 2);
             if (active && sn == peerNode && sp == peerPort) {
