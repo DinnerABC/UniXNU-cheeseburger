@@ -1,0 +1,900 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Native MSM8998 WCN3990 SNOC Wi-Fi full bring-up:
+//   PM8998 LDOs (RPM-GLINK) -> ANOC2 SMMU bypass -> MPSS Q6v5 boot + SMEM GLINK (IPCRTR)
+//   -> WCN3990 MMIO + 12 CE SPIs + DMA arena -> Ath10kWifi (QMI/CE/HTC/WMI/HTT/mac80211/cfg80211)
+//   -> WifiNet (en0 + IO80211Interface + Apple80211).
+// Boot-arg: cb-wifi=1 (opt-in; safe no-op when unset).
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IORegistryEntry.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <kern/clock.h>
+#include <kern/locks.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+#include "QcomPAS.h"
+#include "CheeseburgerModem.h"
+#include "CheeseburgerWifiBdwlan.h"
+#include "nw_abi.h"
+#include "nw_snoc_abi.h"
+
+extern "C" {
+volatile uint64_t cb_wifi[64];
+char cheeseburger_wifi_row[160];
+char cheeseburger_wifi_diag[224];
+void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
+IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+void sheng_wifi_net_start(const uint8_t mac[6]);
+}
+
+namespace {
+
+constexpr uint64_t kRpmMsgBase   = 0x00778000ULL;
+constexpr uint32_t kRpmMsgSize   = 0x00007000U;
+constexpr uint64_t kApcsIpcBase  = 0x17911000ULL;
+constexpr uint32_t kApcsIpcSize  = 0x00001000U;
+constexpr uint64_t kAnoc2SmmuPa  = 0x016c0000ULL;
+constexpr uint32_t kAnoc2SmmuSz  = 0x00040000U;
+constexpr uint64_t kWcnMmioPa    = 0x18800000ULL;
+constexpr uint32_t kWcnMmioSz    = 0x00800000U;
+
+constexpr int kCeIrqBase = 100;
+constexpr int kCeCount   = 12;
+static const uint32_t kCeSpis[kCeCount] = {
+    0x19d, 0x19e, 0x19f, 0x1a0, 0x1a1, 0x1a2,
+    0x1a4, 0x1a5, 0x1a6, 0x1a7, 0x1a8, 0x1a9
+};
+
+struct RegWin {
+    IOMemoryMap *map = nullptr;
+    volatile uint32_t *va = nullptr;
+};
+
+static bool mapWin(RegWin &w, uint64_t pa, uint32_t sz, IOOptionBits cacheMode = kIOMapInhibitCache) {
+    IODeviceMemory *m = IODeviceMemory::withRange(pa, sz);
+    w.map = m ? m->map(kIOMapAnywhere | cacheMode) : nullptr;
+    OSSafeReleaseNULL(m);
+    w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
+    return w.va != nullptr;
+}
+
+static inline uint32_t rd32(const RegWin &w, uint32_t off) {
+    uint32_t v = w.va[off / 4];
+    __asm__ volatile("dmb sy" ::: "memory");
+    return v;
+}
+
+static inline void wr32(const RegWin &w, uint32_t off, uint32_t v) {
+    w.va[off / 4] = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline uint32_t le32(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+static inline void put32(uint8_t *p, uint32_t v) {
+    p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24);
+}
+static inline uint32_t align8(uint32_t n) { return (n + 7u) & ~7u; }
+
+static inline void dcacheClean(const void *p, size_t n) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(63);
+    uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
+    for (; a < e; a += 64) __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static inline void dcacheCleanInv(const void *p, size_t n) {
+    __asm__ volatile("dsb sy" ::: "memory");
+    uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(63);
+    uintptr_t e = reinterpret_cast<uintptr_t>(p) + n;
+    for (; a < e; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint64_t monoNs() {
+    uint64_t absTime = mach_absolute_time(), ns = 0;
+    absolutetime_to_nanoseconds(absTime, &ns);
+    return ns;
+}
+
+static uint64_t monoMs() { return monoNs() / 1000000ULL; }
+
+static void wifiLogfImpl(int level, const char *fmt, ...) {
+    char buf[224];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    IOLog("CB-WIFI[%d]: %s\n", level, buf);
+}
+
+// ---- Hardware-verified SCM backend (MP_ASSIGN svc=12, cmd=22) ----
+struct WifiScmBackend {
+    void smc(QcomSecure::Registers &r) {
+        register uint64_t x0 __asm__("x0") = r.x[0];
+        register uint64_t x1 __asm__("x1") = r.x[1];
+        register uint64_t x2 __asm__("x2") = r.x[2];
+        register uint64_t x3 __asm__("x3") = r.x[3];
+        register uint64_t x4 __asm__("x4") = r.x[4];
+        register uint64_t x5 __asm__("x5") = r.x[5];
+        register uint64_t x6 __asm__("x6") = r.x[6];
+        register uint64_t x7 __asm__("x7") = r.x[7];
+        __asm__ volatile("dsb sy\n\tsmc #0\n\tdsb sy\n\tisb"
+                         : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
+                           "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                         :
+                         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                           "x16", "x17", "cc", "memory");
+        r = {{x0, x1, x2, x3, x4, x5, x6, x7}};
+    }
+    void sleep(unsigned ms) { IOSleep(ms); }
+};
+
+static IOLock *gScmLock = nullptr;
+static IOBufferMemoryDescriptor *gScmDesc = nullptr;
+static uint8_t *gScmVa = nullptr;
+static uint64_t gScmPa = 0;
+
+static bool initScmScratch() {
+    if (gScmVa) return true;
+    gScmLock = IOLockAlloc();
+    gScmDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut, 4096, 0x00000000FFFFF000ULL);
+    if (!gScmDesc || gScmDesc->prepare() != kIOReturnSuccess) return false;
+    gScmVa = static_cast<uint8_t *>(gScmDesc->getBytesNoCopy());
+    gScmPa = gScmDesc->getPhysicalSegment(0, nullptr);
+    return gScmVa && gScmPa;
+}
+
+static int scmAssignMemImpl(uint64_t memAddr, size_t memSz, uint64_t *srcvm,
+                            const int *dstVmids, const int *dstPerms, unsigned int dstCnt) {
+    if (!gScmVa || !srcvm || !dstVmids || !dstPerms || !dstCnt || dstCnt > 4) return -22;
+    IOLockLock(gScmLock);
+    // Layout in 4 KiB scratch:
+    //   [0x000] mem_prot_info: { u64 addr, u64 size } (16 B)
+    //   [0x040] src_vmids: u32[4]
+    //   [0x080] dst_perms: { u64 vmid, u64 perm, u64 ctx, u64 ctx_sz }[4] (32 B each)
+    //   [0x180] ext_args:  u64[8] (indirect SMC args 4..7)
+    memset(gScmVa, 0, 512);
+    uint64_t *memInfo = reinterpret_cast<uint64_t *>(gScmVa + 0x000);
+    memInfo[0] = memAddr;
+    memInfo[1] = memSz;
+
+    uint32_t *srcArr = reinterpret_cast<uint32_t *>(gScmVa + 0x040);
+    uint32_t srcCnt = 0;
+    uint64_t mask = *srcvm;
+    for (uint32_t v = 0; v < 64 && srcCnt < 4; ++v) {
+        if (mask & (1ULL << v)) srcArr[srcCnt++] = v;
+    }
+
+    uint64_t *dstArr = reinterpret_cast<uint64_t *>(gScmVa + 0x080);
+    uint64_t newMask = 0;
+    for (unsigned i = 0; i < dstCnt; ++i) {
+        dstArr[i * 4 + 0] = uint64_t(dstVmids[i]);
+        dstArr[i * 4 + 1] = uint64_t(dstPerms[i]);
+        dstArr[i * 4 + 2] = 0;
+        dstArr[i * 4 + 3] = 0;
+        newMask |= (1ULL << uint32_t(dstVmids[i]));
+    }
+
+    // ARM64 SCM_SIP_FNID(12, 22) with 7 args (arginfo = 0x1117: 7 args, RO/RO/RO/val/RO/val/val)
+    // Wait: SMC64 passes x1=arginfo, x2=arg0, x3=arg1, x4=arg2, x5=ext_args_pa (arg3..arg6)
+    uint64_t *ext = reinterpret_cast<uint64_t *>(gScmVa + 0x180);
+    ext[0] = uint64_t(srcCnt) * sizeof(uint32_t); // arg3: src_sz
+    ext[1] = gScmPa + 0x080;                      // arg4: dst_pa
+    ext[2] = uint64_t(dstCnt) * 32ULL;            // arg5: dst_sz
+    ext[3] = 0;                                   // arg6: spare
+    dcacheCleanInv(gScmVa, 512);
+
+    WifiScmBackend backend;
+    QcomSecure::Registers r{};
+    // SMC64 SIP svc=0x0c cmd=0x16 -> 0xc2000c16
+    r.x[0] = 0xc2000c16ULL;
+    r.x[1] = 0x1117ULL;
+    r.x[2] = gScmPa + 0x000; // arg0: mem_info_pa
+    r.x[3] = 16ULL;          // arg1: mem_info_sz
+    r.x[4] = gScmPa + 0x040; // arg2: src_pa
+    r.x[5] = gScmPa + 0x180; // ext_args_pa
+    int rc = -1;
+    for (int retry = 0; retry < 32; ++retry) {
+        backend.smc(r);
+        int64_t st = static_cast<int64_t>(r.x[0]);
+        if (st == 1) { IOSleep(2); r.x[0] = 0xc2000001ULL; continue; } // INTERRUPTED -> retry
+        rc = (st == 0) ? 0 : int(st);
+        break;
+    }
+    if (rc == 0) *srcvm = newMask;
+    IOLockUnlock(gScmLock);
+    return rc;
+}
+
+static int snocScmAssignBridge(uint64_t memAddr, size_t memSz, uint64_t *srcvm,
+                               const struct nw_snoc_vmperm *newvm, unsigned int dstCnt) {
+    int vmids[4] = {}, perms[4] = {};
+    if (dstCnt > 4) return -22;
+    for (unsigned i = 0; i < dstCnt; ++i) {
+        vmids[i] = newvm[i].vmid;
+        perms[i] = newvm[i].perm;
+    }
+    int rc = scmAssignMemImpl(memAddr, memSz, srcvm, vmids, perms, dstCnt);
+    if (rc) wifiLogfImpl(3, "snoc: scm_assign(0x%llx, 0x%zx) -> %d", memAddr, memSz, rc);
+    return rc;
+}
+
+// ---- Hardware-verified RPM-GLINK transport ----
+struct RpmGlink {
+    RegWin msg, ipc;
+    IOLock *lock = nullptr;
+    uint32_t txOff = 0, txLen = 0, rxOff = 0, rxLen = 0;
+    uint32_t msgId = 0, expectedId = 0;
+    uint16_t remoteId = 0;
+    bool verAck = false, localAck = false, remoteOpen = false;
+    int32_t lastAck = -1;
+    uint8_t reply[256] = {};
+    uint32_t replyBytes = 0;
+
+    void kick() { wr32(ipc, 0x08, 1u); }
+
+    bool cursor(uint32_t off, uint32_t len, uint32_t &head, uint32_t &tail) const {
+        if (!len || (len & 7u)) return false;
+        tail = rd32(msg, off);
+        head = rd32(msg, off + 4);
+        return head < len && tail < len && !(head & 7u) && !(tail & 7u);
+    }
+
+    bool locate() {
+        uint32_t toc = kRpmMsgSize - 256;
+        if (rd32(msg, toc) != 0x67727430u) return false;
+        uint32_t cnt = rd32(msg, toc + 4);
+        if (cnt > 20) return false;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            uint32_t id = rd32(msg, toc + 8 + 12 * i);
+            uint32_t off = rd32(msg, toc + 12 + 12 * i);
+            uint32_t len = rd32(msg, toc + 16 + 12 * i);
+            if (id == 0x61703272u) { txOff = off; txLen = len; }
+            else if (id == 0x72326170u) { rxOff = off; rxLen = len; }
+        }
+        return txLen >= 512 && rxLen >= 512;
+    }
+
+    void peek(uint8_t *out, uint32_t cnt, uint32_t skip = 0) const {
+        uint32_t tail = rd32(msg, rxOff);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            uint32_t idx = (tail + skip + i) % rxLen;
+            out[i] = static_cast<uint8_t>(rd32(msg, rxOff + 8 + (idx & ~3u)) >> (8 * (idx & 3u)));
+        }
+    }
+
+    void consume(uint32_t cnt) {
+        uint32_t tail = rd32(msg, rxOff);
+        wr32(msg, rxOff, (tail + cnt) % rxLen);
+    }
+
+    bool send(uint16_t cmd, uint16_t ch, uint32_t param, const uint8_t *payload = nullptr, uint32_t cnt = 0) {
+        uint32_t sz = align8(8 + cnt);
+        uint32_t head = 0, tail = 0;
+        if (cnt > 264 || !cursor(txOff, txLen, head, tail)) return false;
+        if (txLen - ((head + txLen - tail) % txLen) <= sz + 8) return false;
+        uint8_t frame[280] = {};
+        put32(frame, uint32_t(cmd) | (uint32_t(ch) << 16));
+        put32(frame + 4, param);
+        if (payload && cnt) memcpy(frame + 8, payload, cnt);
+        for (uint32_t i = 0; i < sz; i += 4)
+            wr32(msg, txOff + 8 + ((head + i) % txLen), le32(frame + i));
+        wr32(msg, txOff + 4, (head + sz) % txLen);
+        kick();
+        return true;
+    }
+
+    void parseReply() {
+        if (replyBytes < 8 || le32(reply) != 0x00716572u) return;
+        bool found = false, err = false;
+        uint32_t id = 0;
+        for (uint32_t pos = 8; pos + 8 <= replyBytes;) {
+            uint32_t type = le32(reply + pos), len = le32(reply + pos + 4);
+            if (len > replyBytes - pos - 8) break;
+            if (type == 0x2367736du && len == 4) { found = true; id = le32(reply + pos + 8); }
+            else if (type == 0x00727265u) err = true;
+            pos += 8 + ((len + 3u) & ~3u);
+        }
+        if (found && id == expectedId && expectedId != 0) lastAck = err ? 1 : 0;
+    }
+
+    int step() {
+        uint32_t head = 0, tail = 0;
+        if (!cursor(rxOff, rxLen, head, tail)) return -1;
+        uint32_t av = (head + rxLen - tail) % rxLen;
+        if (av < 8) return 0;
+        uint8_t hdr[16] = {};
+        peek(hdr, 8);
+        uint16_t cmd = uint16_t(le32(hdr) & 0xffffu);
+        uint16_t cid = uint16_t(le32(hdr) >> 16);
+        uint32_t param = le32(hdr + 4);
+        uint32_t sz = 8;
+        switch (cmd) {
+        case 0: if (cid == 1) send(1, 1, 0); break;
+        case 1: if (cid == 1 && param == 0) verAck = true; break;
+        case 2: {
+            if (!cid || !param || param > 64) return -1;
+            sz = align8(8 + param);
+            if (av < sz) return 0;
+            char name[65] = {};
+            peek(reinterpret_cast<uint8_t *>(name), param, 8);
+            if (strcmp(name, "rpm_requests") == 0) {
+                if (!send(4, cid, 0)) return 0;
+                remoteId = cid; remoteOpen = true;
+            }
+            break;
+        }
+        case 3: if (cid && cid != remoteId) send(11, cid, 0); break;
+        case 4: if (cid == 1) localAck = true; break;
+        case 9:
+        case 12: {
+            if (av < 16) return 0;
+            peek(hdr, 16);
+            uint32_t chunk = le32(hdr + 8), left = le32(hdr + 12);
+            if (!chunk || chunk > 256 || left > 256 - chunk) return -1;
+            sz = align8(16 + chunk);
+            if (av < sz) return 0;
+            if (remoteOpen && cid == remoteId) {
+                if (cmd == 9) replyBytes = 0;
+                if (replyBytes + chunk <= sizeof(reply)) {
+                    peek(reply + replyBytes, chunk, 16);
+                    replyBytes += chunk;
+                }
+                if (left == 0) { parseReply(); replyBytes = 0; }
+            }
+            break;
+        }
+        case 13: kick(); break;
+        default: break;
+        }
+        consume(sz);
+        return 1;
+    }
+
+    bool connect() {
+        lock = IOLockAlloc();
+        if (!mapWin(msg, kRpmMsgBase, kRpmMsgSize) || !mapWin(ipc, kApcsIpcBase, kApcsIpcSize)) return false;
+        if (!locate()) return false;
+        if (!send(0, 1, 0)) return false;
+        bool openSent = false;
+        static const char kName[] = "rpm_requests";
+        for (unsigned ms = 0; ms < 500; ++ms) {
+            for (int k = 0; k < 16; ++k) if (step() <= 0) break;
+            if (verAck && !openSent) {
+                openSent = true;
+                send(2, 1, sizeof(kName), reinterpret_cast<const uint8_t *>(kName), sizeof(kName));
+            }
+            if (verAck && localAck && remoteOpen) return true;
+            IOSleep(1);
+        }
+        return false;
+    }
+
+    int request(uint32_t type, uint32_t resource, uint32_t key, uint32_t val) {
+        if (!remoteOpen) return -1;
+        IOLockLock(lock);
+        uint32_t id = ++msgId;
+        expectedId = id;
+        lastAck = -1;
+        uint8_t body[40] = {};
+        put32(body + 0, 0x00716572u); // "req\0"
+        put32(body + 4, 32);
+        put32(body + 8, id);
+        put32(body + 12, 0);          // active set
+        put32(body + 16, type);
+        put32(body + 20, resource);
+        put32(body + 24, 12);         // kvp bytes
+        put32(body + 28, key);
+        put32(body + 32, 4);
+        put32(body + 36, val);
+
+        uint8_t tx[48] = {};
+        put32(tx + 0, sizeof(body));
+        put32(tx + 4, 0);
+        memcpy(tx + 8, body, sizeof(body));
+        if (!send(9, 1, 0, tx, sizeof(tx))) { IOLockUnlock(lock); return -2; }
+        for (unsigned ms = 0; ms < 250; ++ms) {
+            for (int k = 0; k < 16; ++k) if (step() <= 0) break;
+            if (lastAck >= 0) break;
+            IOSleep(1);
+        }
+        int rc = (lastAck == 0) ? 0 : -3;
+        IOLockUnlock(lock);
+        return rc;
+    }
+} gRpm;
+
+static int rpmSendBridge(uint32_t type, uint32_t resource, uint32_t key, uint32_t val) {
+    return gRpm.request(type, resource, key, val);
+}
+
+// ---- ANOC2 SMMU (0x016c0000) bypass for WCN3990 SIDs 0x1900 & 0x1901 ----
+static int configureAnoc2SmmuBypass() {
+    RegWin smmu;
+    if (!mapWin(smmu, kAnoc2SmmuPa, kAnoc2SmmuSz)) return -1;
+    uint32_t idr0 = rd32(smmu, 0x20);
+    uint32_t numSmrg = idr0 & 0xffu;
+    if (numSmrg == 0 || numSmrg > 128) numSmrg = 64;
+    static const uint16_t kWlanSids[2] = { 0x1900, 0x1901 };
+    int configured = 0;
+    for (uint16_t sid : kWlanSids) {
+        int slot = -1;
+        for (uint32_t i = 0; i < numSmrg; ++i) {
+            uint32_t smr = rd32(smmu, 0x800 + i * 4);
+            if ((smr & (1u << 31)) && (smr & 0x7fffu) == sid) { slot = int(i); break; }
+            if (slot < 0 && !(smr & (1u << 31))) slot = int(i);
+        }
+        if (slot >= 0) {
+            wr32(smmu, 0x800 + uint32_t(slot) * 4, (1u << 31) | uint32_t(sid));
+            wr32(smmu, 0xc00 + uint32_t(slot) * 4, (1u << 16)); // S2CR TYPE=1 (Bypass)
+            configured++;
+        }
+    }
+    OSSafeReleaseNULL(smmu.map);
+    return configured;
+}
+
+// ---- 16 MiB Contiguous DMA Arena (< 4 GiB) ----
+// First 1 MiB (1 MiB aligned) reserved for WCN3990 MSA (0x100000).
+// Remaining 15 MiB managed in 4 KiB pages for CE rings, descriptors, and SKB DMA buffers.
+struct DmaArena {
+    static constexpr size_t kTotalBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kPageSize   = 4096u;
+    static constexpr size_t kMsaPages   = 256u; // 1 MiB
+    static constexpr size_t kTotalPages = kTotalBytes / kPageSize; // 4096
+    IOBufferMemoryDescriptor *desc = nullptr;
+    IOLock *lock = nullptr;
+    uint8_t *va = nullptr;
+    uint64_t pa = 0;
+    uint8_t used[kTotalPages] = {};
+    uint32_t runLen[kTotalPages] = {};
+    bool msaUsed = false;
+
+    bool init() {
+        lock = IOLockAlloc();
+        desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut,
+            kTotalBytes, 0x00000000FFF00000ULL);
+        if (!desc || desc->prepare() != kIOReturnSuccess) return false;
+        va = static_cast<uint8_t *>(desc->getBytesNoCopy());
+        pa = desc->getPhysicalSegment(0, nullptr);
+        if (!va || !pa) return false;
+        memset(va, 0, kTotalBytes);
+        dcacheCleanInv(va, kTotalBytes);
+        return true;
+    }
+
+    void *alloc(size_t n, uint64_t *bus) {
+        if (!va || !n) return nullptr;
+        IOLockLock(lock);
+        if (n == 0x100000u && !msaUsed) {
+            msaUsed = true;
+            memset(va, 0, 0x100000u);
+            dcacheCleanInv(va, 0x100000u);
+            if (bus) *bus = pa;
+            IOLockUnlock(lock);
+            return va;
+        }
+        size_t pages = (n + kPageSize - 1u) / kPageSize;
+        size_t run = 0, start = kMsaPages;
+        for (size_t i = kMsaPages; i < kTotalPages; ++i) {
+            if (!used[i]) {
+                if (run == 0) start = i;
+                if (++run == pages) {
+                    for (size_t j = 0; j < pages; ++j) used[start + j] = 1;
+                    runLen[start] = uint32_t(pages);
+                    uint8_t *p = va + start * kPageSize;
+                    memset(p, 0, pages * kPageSize);
+                    dcacheCleanInv(p, pages * kPageSize);
+                    if (bus) *bus = pa + start * kPageSize;
+                    IOLockUnlock(lock);
+                    return p;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        IOLockUnlock(lock);
+        return nullptr;
+    }
+
+    void free(size_t n, void *p, uint64_t bus) {
+        (void)n; (void)bus;
+        if (!va || !p) return;
+        uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(va);
+        if (off >= kTotalBytes) return;
+        IOLockLock(lock);
+        if (off == 0) { msaUsed = false; IOLockUnlock(lock); return; }
+        size_t idx = off / kPageSize;
+        if (idx >= kMsaPages && idx < kTotalPages && runLen[idx]) {
+            uint32_t cnt = runLen[idx];
+            runLen[idx] = 0;
+            for (uint32_t j = 0; j < cnt && idx + j < kTotalPages; ++j) used[idx + j] = 0;
+        }
+        IOLockUnlock(lock);
+    }
+
+    uint64_t map(void *p, size_t n, int dir) {
+        if (!va || !p) return 0;
+        uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(va);
+        if (off >= kTotalBytes || off + n > kTotalBytes) return 0;
+        if (dir == 1) dcacheClean(p, n);
+        else dcacheCleanInv(p, n);
+        return pa + off;
+    }
+
+    void sync(uint64_t bus, size_t n, int dir) {
+        if (!va || bus < pa || bus - pa >= kTotalBytes) return;
+        void *p = va + (bus - pa);
+        if (dir == 1) dcacheClean(p, n);
+        else dcacheCleanInv(p, n);
+    }
+} gDma;
+
+// ---- Heap allocator wrapper with size prefix for lx_platform ----
+static void *platAlloc(size_t n) {
+    size_t total = n + 16;
+    uint64_t *p = static_cast<uint64_t *>(IOMalloc(total));
+    if (!p) return nullptr;
+    p[0] = total;
+    p[1] = 0x57494649414c4c4fULL;
+    memset(p + 2, 0, n);
+    return p + 2;
+}
+
+static void platFree(void *ptr) {
+    if (!ptr) return;
+    uint64_t *p = static_cast<uint64_t *>(ptr) - 2;
+    if (p[1] != 0x57494649414c4c4fULL) return;
+    size_t total = size_t(p[0]);
+    p[1] = 0;
+    IOFree(p, total);
+}
+
+// ---- Firmware & MAC provider ----
+static uint8_t gBoardMac[6] = { 0x02, 0x15, 0x89, 0x98, 0x39, 0x90 };
+static char gWlanMacText[48] = "Intf0MacAddress=021589983990\n";
+
+static void loadChosenMac() {
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (chosen) {
+        OSData *d = OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0"));
+        if (d && d->getLength() == 6) {
+            const uint8_t *m = static_cast<const uint8_t *>(d->getBytesNoCopy());
+            if ((m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0 && !(m[0] & 1)) {
+                memcpy(gBoardMac, m, 6);
+            }
+        }
+        chosen->release();
+    }
+    snprintf(gWlanMacText, sizeof(gWlanMacText),
+             "Intf0MacAddress=%02X%02X%02X%02X%02X%02X\n",
+             gBoardMac[0], gBoardMac[1], gBoardMac[2],
+             gBoardMac[3], gBoardMac[4], gBoardMac[5]);
+}
+
+static int platFwGet(const char *name, const uint8_t **data, size_t *size) {
+    if (!name || !data || !size) return -22;
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    if (strcmp(base, "board.bin") == 0 || strcmp(base, "bdwlan.bin") == 0) {
+        *data = cb_wifi_bdwlan;
+        *size = cb_wifi_bdwlan_size;
+        return 0;
+    }
+    if (strcmp(base, "wlan_mac.bin") == 0) {
+        *data = reinterpret_cast<const uint8_t *>(gWlanMacText);
+        *size = strlen(gWlanMacText);
+        return 0;
+    }
+    return -2; // -ENOENT (forces ath10k board-2.bin -> board.bin fallback)
+}
+
+// ---- CE Interrupt delivery & Worker wakeup ----
+static volatile uint32_t gPendingCeMask = 0;
+static volatile uint32_t gCeIrqCount = 0;
+static int gWakeEvent = 0;
+static bool gNetStarted = false;
+static RegWin gWcnMmio;
+
+static void ceIrqHandler(void *ctx) {
+    uint32_t idx = uint32_t(reinterpret_cast<uintptr_t>(ctx));
+    if (idx < kCeCount) {
+        __atomic_fetch_or(&gPendingCeMask, 1u << idx, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gCeIrqCount, 1u, __ATOMIC_RELAXED);
+        thread_wakeup(&gWakeEvent);
+    }
+}
+
+static void drainPendingIrqs() {
+    uint32_t mask = __atomic_exchange_n(&gPendingCeMask, 0u, __ATOMIC_ACQ_REL);
+    if (mask) nw_wifi_irq_pending(mask);
+}
+
+static void glinkRxBridge(const void *pkt, size_t len) {
+    nw_qrtr_glink_rx(pkt, len);
+}
+
+static int glinkTxBridge(void *, const void *pkt, size_t len) {
+    return cb_modem_glink_tx(pkt, len);
+}
+
+static void glinkPollBridge(void *) {
+    cb_modem_glink_poll(glinkRxBridge);
+}
+
+static void platPoll() {
+    cb_modem_glink_poll(glinkRxBridge);
+    drainPendingIrqs();
+    nw_wifi_poll();
+}
+
+static void platSleepMs(unsigned int ms) {
+    if (ms == 0) return;
+    if (ms > 50) ms = 50;
+    IOSleep(ms);
+}
+
+static void platLog(int level, const char *line) {
+    IOLog("ATH10K[%d]: %s\n", level, line ? line : "");
+}
+
+static void platHalt() {
+    wifiLogfImpl(3, "ath10k halt requested");
+}
+
+static void platBusyDelayUs(unsigned int us) { IODelay(us); }
+
+static const struct lx_platform gPlat = {
+    .now_ms = monoMs,
+    .sleep_ms = platSleepMs,
+    .poll = platPoll,
+    .log = platLog,
+    .halt = platHalt,
+    .alloc = platAlloc,
+    .free = platFree,
+    .dma_alloc = [](size_t n, uint64_t *bus) -> void * { return gDma.alloc(n, bus); },
+    .dma_free = [](size_t n, void *p, uint64_t bus) { gDma.free(n, p, bus); },
+    .dma_map = [](void *p, size_t n, int dir) -> uint64_t { return gDma.map(p, n, dir); },
+    .dma_sync = [](uint64_t bus, size_t n, int dir) { gDma.sync(bus, n, dir); },
+    .fw_get = platFwGet,
+    .now_ns = monoNs,
+    .boottime_ns = monoNs,
+    .busy_delay_us = platBusyDelayUs,
+    .preempt_disable = nullptr,
+    .preempt_enable = nullptr,
+};
+
+static struct nw_board gBoard = {};
+
+static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
+                       int smmuSids, int irqsAttached, const CbModemStatus &ms) {
+    cb_wifi[0] = topStage;
+    cb_wifi[1] = uint64_t(int64_t(topErr));
+    cb_wifi[2] = railsMask;
+    cb_wifi[3] = uint64_t(smmuSids);
+    cb_wifi[4] = ms.stage;
+    cb_wifi[5] = uint64_t(int64_t(ms.err));
+    cb_wifi[6] = ms.glink_open;
+    cb_wifi[7] = nw_wifi_stats.stage;
+    cb_wifi[8] = uint64_t(int64_t(nw_wifi_stats.last_err));
+    cb_wifi[9] = gCeIrqCount;
+    cb_wifi[10] = gNetStarted ? 1 : 0;
+
+    snprintf(cheeseburger_wifi_row, sizeof(cheeseburger_wifi_row),
+             "CB WIFI stg=%u err=%d rails=%x smmu=%d irq=%d mdm=%u/%d gl=%u/%u/%u",
+             topStage, topErr, railsMask, smmuSids, irqsAttached,
+             ms.stage, ms.err, ms.glink_open, ms.glink_tx_cnt, ms.glink_rx_cnt);
+    snprintf(cheeseburger_wifi_diag, sizeof(cheeseburger_wifi_diag),
+             "CB WIFI2 ath=%u/%d scans=%u bss=%u ceirq=%u net=%u mba=%x segs=%u",
+             nw_wifi_stats.stage, nw_wifi_stats.last_err,
+             nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
+             gCeIrqCount, gNetStarted ? 1u : 0u,
+             ms.mba_status, ms.segs_loaded);
+}
+
+static inline void wifiStep(const char *tag) {
+    if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step(tag);
+}
+
+static void wifiWorkerThread(void *, wait_result_t) {
+    // Delay Wi-Fi hardware bring-up until after GPU probe (default 8s) and initial
+    // BootLog snapshots complete, so Wi-Fi never blocks GPU init or early telemetry.
+    uint32_t delaySec = 18;
+    PE_parse_boot_argn("cb-wifi-delay", &delaySec, sizeof(delaySec));
+    if (delaySec < 1) delaySec = 1;
+    if (delaySec > 120) delaySec = 120;
+    uint32_t maxStage = 99;
+    PE_parse_boot_argn("cb-wifi-max", &maxStage, sizeof(maxStage));
+    uint32_t touchSmmu = 0;
+    PE_parse_boot_argn("cb-wifi-smmu", &touchSmmu, sizeof(touchSmmu));
+
+    for (uint32_t s = 0; s < delaySec; ++s) IOSleep(1000);
+    loadChosenMac();
+
+    CbModemStatus ms{};
+    uint32_t railsMask = 0;
+    int smmuSids = 0, irqsAttached = 0;
+    updateDiag(1, 0, 0, 0, 0, ms);
+    wifiStep("wifi-s1-rpm");
+    if (maxStage < 1) return;
+
+    // Stage 1: Init SCM scratch + RPM-GLINK + 4 PM8998 WCN3990 LDOs
+    if (!initScmScratch() || !gRpm.connect()) {
+        updateDiag(1, -1, 0, 0, 0, ms);
+        wifiLogfImpl(3, "SCM or RPM-GLINK init failed");
+        wifiStep("wifi-s1-fail");
+        return;
+    }
+
+    struct LdoSpec { uint32_t id, uv; };
+    static const LdoSpec kLdos[4] = {
+        { 5,  800000 },  // vdd-0.8-cx-mx
+        { 7,  1800000 }, // vdd-1.8-xo
+        { 17, 1304000 }, // vdd-1.3-rfa
+        { 25, 3312000 }, // vdd-3.3-ch0
+    };
+    for (int i = 0; i < 4; ++i) {
+        if (gRpm.request(0x616f646cu, kLdos[i].id, 0x00007675u, kLdos[i].uv) == 0 &&
+            gRpm.request(0x616f646cu, kLdos[i].id, 0x6e657773u, 1) == 0) {
+            railsMask |= (1u << i);
+        }
+    }
+    updateDiag(2, 0, railsMask, 0, 0, ms);
+    wifiStep("wifi-s2-ldo");
+    if (maxStage < 2) return;
+
+    // Stage 2: ANOC2 SMMU (0x016c0000) is clock-gated / HYP-managed on MSM8998;
+    // direct EL1 MMIO read/write without aggre2 clocks can fault/hang the SoC.
+    // Default to HYP/boot bypass (cb-wifi-smmu=0); opt-in via cb-wifi-smmu=1.
+    if (touchSmmu) {
+        wifiStep("wifi-s2-smmu");
+        smmuSids = configureAnoc2SmmuBypass();
+    } else {
+        smmuSids = -2; // skipped (default HYP bypass)
+    }
+    updateDiag(3, 0, railsMask, smmuSids, 0, ms);
+    if (maxStage < 3) return;
+
+    // Stage 3: Boot MSM8998 MPSS Q6v5 + open SMEM GLINK "IPCRTR"
+    wifiStep("wifi-s3-mdm");
+    CbModemCallbacks mcb = {
+        .rpm_send = rpmSendBridge,
+        .scm_assign = scmAssignMemImpl,
+        .logf = wifiLogfImpl,
+    };
+    int mrc = cb_modem_boot_and_glink_start(&mcb, &ms);
+    updateDiag(4, mrc, railsMask, smmuSids, 0, ms);
+    if (mrc != 0) {
+        wifiLogfImpl(3, "MPSS boot/GLINK failed: rc=%d stg=%u err=%d", mrc, ms.stage, ms.err);
+        wifiStep("wifi-modem-fail");
+        return;
+    }
+    wifiStep("wifi-s3-ok");
+    if (maxStage < 4) return;
+
+    // Stage 4: Map WCN3990 MMIO + DMA arena + attach 12 CE SPIs
+    wifiStep("wifi-s4-mmio");
+    if (!mapWin(gWcnMmio, kWcnMmioPa, kWcnMmioSz) || !gDma.init()) {
+        updateDiag(5, -5, railsMask, smmuSids, 0, ms);
+        wifiLogfImpl(3, "WCN3990 MMIO or DMA arena init failed");
+        wifiStep("wifi-s4-fail");
+        return;
+    }
+
+    if (&armcpu_spi_attach) {
+        for (int i = 0; i < kCeCount; ++i) {
+            uint32_t rb = 0; uint64_t route = 0;
+            if (armcpu_spi_attach(32u + kCeSpis[i], false, ceIrqHandler,
+                                  reinterpret_cast<void *>(uintptr_t(i)), &rb, &route) == kIOReturnSuccess) {
+                irqsAttached++;
+            }
+        }
+    }
+    nw_wifi_irq_mode(irqsAttached == kCeCount ? 1 : 0);
+    if (maxStage < 5) return;
+
+    // Stage 5: Configure SNOC + start Ath10kWifi
+    wifiStep("wifi-s5-ath");
+    struct nw_snoc_ops sops = {};
+    sops.mmio_pa = kWcnMmioPa;
+    sops.mmio_va = const_cast<uint32_t *>(gWcnMmio.va);
+    sops.mmio_len = kWcnMmioSz;
+    sops.ce_irq_base = kCeIrqBase;
+    sops.ce_irq_count = kCeCount;
+    sops.scm_assign_mem = snocScmAssignBridge;
+    sops.glink_tx = glinkTxBridge;
+    sops.glink_poll = glinkPollBridge;
+    sops.glink_ctx = nullptr;
+    nw_snoc_configure(&sops);
+
+    gBoard.bar = const_cast<uint32_t *>(gWcnMmio.va);
+    gBoard.bar_len = kWcnMmioSz;
+    gBoard.irq_base = kCeIrqBase;
+
+    nw_wifi_set_platform(&gPlat);
+    int wrc = nw_wifi_start(&gPlat, &gBoard);
+    cb_modem_get_status(&ms);
+    updateDiag(6, wrc, railsMask, smmuSids, irqsAttached, ms);
+    if (wrc != 0) {
+        wifiLogfImpl(3, "nw_wifi_start failed: %d", wrc);
+        wifiStep("wifi-ath10k-fail");
+        return;
+    }
+    wifiStep("wifi-ath10k-up");
+
+    // Stage 6: Steady-state worker loop (pumps GLINK + CE IRQs + ath10k/mac80211/cfg80211 + starts WifiNet)
+    uint64_t lastDiagMs = 0;
+    for (;;) {
+        cb_modem_glink_poll(glinkRxBridge);
+        drainPendingIrqs();
+        int busy = nw_wifi_step();
+
+        if (!gNetStarted && nw_wifi_stats.stage >= 3) {
+            struct nw_wifi_status st{};
+            nw_wifi_status_get(&st);
+            const uint8_t *mac = (st.mac[0] | st.mac[1] | st.mac[2] | st.mac[3] | st.mac[4] | st.mac[5])
+                ? st.mac : gBoardMac;
+            gNetStarted = true;
+            sheng_wifi_net_start(mac);
+            wifiLogfImpl(6, "WifiNet started en0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
+                         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        }
+
+        uint64_t now = monoMs();
+        if (now - lastDiagMs >= 1000) {
+            lastDiagMs = now;
+            cb_modem_get_status(&ms);
+            updateDiag(gNetStarted ? 8 : 7, 0, railsMask, smmuSids, irqsAttached, ms);
+        }
+
+        if (!busy && !__atomic_load_n(&gPendingCeMask, __ATOMIC_ACQUIRE)) {
+            unsigned waitMs = nw_wifi_wait_ms(10);
+            if (waitMs > 0) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(waitMs, kMillisecondScale, &dl);
+                assert_wait_deadline(&gWakeEvent, THREAD_UNINT, dl);
+                if (!__atomic_load_n(&gPendingCeMask, __ATOMIC_ACQUIRE))
+                    thread_block(THREAD_CONTINUE_NULL);
+                else
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+            }
+        }
+    }
+}
+
+} // namespace
+
+// Hooks called by WifiNet.cpp
+extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
+    char buf[224];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    IOLog("WIFI-NET[%d]: %s\n", level, buf);
+}
+
+extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size) {
+    return platFwGet(name, data, size);
+}
+
+extern "C" void sheng_wifi_wake(void) {
+    thread_wakeup(&gWakeEvent);
+}
+
+extern "C" void cheeseburger_wifi_probe(void) {
+    uint32_t en = 0;
+    PE_parse_boot_argn("cb-wifi", &en, sizeof(en));
+    if (en != 1) return;
+    thread_t t = nullptr;
+    if (kernel_thread_start(wifiWorkerThread, nullptr, &t) == KERN_SUCCESS) {
+        thread_deallocate(t);
+    }
+}

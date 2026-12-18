@@ -716,6 +716,7 @@ extern void sheng_backlight_probe(void);
 extern "C" void cheeseburger_buttons_probe(void);
 extern "C" void cheeseburger_touch_probe(void);
 extern "C" void cheeseburger_usb_probe(void);
+extern "C" void cheeseburger_wifi_probe(void);
 extern "C" void cheeseburger_disp_probe(void);
 extern "C" void cheeseburger_gpu_probe(void);
 extern "C" void cheeseburger_cpufreq_probe(void);
@@ -725,6 +726,7 @@ void native_legacy_display_late_probe(void) {
     cheeseburger_buttons_probe();
     cheeseburger_touch_probe();
     cheeseburger_usb_probe();
+    cheeseburger_wifi_probe();
     cheeseburger_disp_probe();
     cheeseburger_gpu_probe();
     cheeseburger_cpufreq_probe();
