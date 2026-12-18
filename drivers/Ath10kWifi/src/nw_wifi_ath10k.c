@@ -111,7 +111,8 @@ void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
     lx_plat = p;
     nw_board = b;
-    ath10k_debug_mask = 0;
+    /* Enable QMI | BOOT | HTC | WMI debug logs for bring-up diagnostics */
+    ath10k_debug_mask = 0x00200026u;
     nw_wifi_buffer_pool_configure(1024 * 1024);
     lx_root_init();
     nw_qrtr_init();

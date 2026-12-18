@@ -119,6 +119,14 @@ static inline void ktime_get_real_ts64(struct timespec64 *ts) {
 }
 #endif
 
+#undef of_property_read_bool
+static inline bool of_property_read_bool(const struct device_node *np, const char *propname) {
+    (void)np;
+    if (propname && strcmp(propname, "qcom,snoc-host-cap-8bit-quirk") == 0)
+        return true;
+    return false;
+}
+
 static inline int of_property_read_u8(const struct device_node *np, const char *propname, u8 *out) {
     (void)np; (void)propname; (void)out; return -ENOENT;
 }
