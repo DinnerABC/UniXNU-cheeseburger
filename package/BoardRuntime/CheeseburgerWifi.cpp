@@ -701,6 +701,16 @@ static void glinkRxBridge(const void *pkt, size_t len) {
 }
 
 static int glinkTxBridge(void *, const void *pkt, size_t len) {
+    // nw_qrtr.c sends QRTR_TYPE_RESUME_TX (type=7) to the peer data port instead of QRTR_PORT_CTRL (0xfffffffe).
+    // MSM8998 MPSS drops RESUME_TX unless both src_port and dst_port are 0xfffffffe, stalling WLFW after CAP_RESP!
+    const uint8_t *b = static_cast<const uint8_t *>(pkt);
+    if (b && len >= 52 && len <= 64 && b[0] == 1 && le32(b + 4) == 7u) {
+        uint8_t fix[64];
+        memcpy(fix, b, len);
+        put32(fix + 12, 0xfffffffeu); // src_port = QRTR_PORT_CTRL
+        put32(fix + 28, 0xfffffffeu); // dst_port = QRTR_PORT_CTRL
+        return cb_modem_glink_tx(fix, len);
+    }
     return cb_modem_glink_tx(pkt, len);
 }
 
