@@ -14,14 +14,18 @@ namespace CbTqftp {
 
 constexpr uint32_t kLocalNode     = 1u;
 constexpr uint32_t kModemNode     = 0u;
+constexpr uint32_t kQrtrNodeBcast = 0xffffffffu;
 constexpr uint32_t kQrtrPortCtrl  = 0xfffffffeu;
 constexpr uint32_t kTqftpService  = 4096u; // 0x1000
 constexpr uint32_t kTqftpPort     = 0x5000u;
 constexpr uint32_t kTqftpXferPort = 0x5001u;
 
 constexpr uint32_t kQrtrTypeData      = 1u;
+constexpr uint32_t kQrtrTypeHello     = 2u;
 constexpr uint32_t kQrtrTypeNewServer = 4u;
 constexpr uint32_t kQrtrTypeResumeTx  = 6u;
+constexpr uint32_t kQrtrTypePing      = 9u;
+constexpr uint32_t kQrtrTypeNewLookup = 10u;
 
 struct Server {
     int (*glinkTx)(const void *pkt, size_t len) = nullptr;
@@ -42,6 +46,7 @@ struct Server {
     char curName[64] = {};
 
     // Telemetry counters
+    uint32_t pubCnt = 0;
     uint32_t rrqCnt = 0;
     uint32_t doneCnt = 0;
     uint32_t errCnt = 0;
@@ -78,10 +83,12 @@ struct Server {
         return rc == 0;
     }
 
-    void publish() {
-        if (published || !glinkTx) return;
+    void publish(bool force = false) {
+        if ((!force && published) || !glinkTx) return;
         published = true;
-        // Announce tqftpserv (service=4096, instance=1 & 0) to Modem control port
+        pubCnt++;
+        // Broadcast tqftpserv (service=4096, instance=1 & 0) to QRTR_NODE_BCAST:QRTR_PORT_CTRL
+        // per linux-msm/qrtr & linux-msm/tqftpserv protocol.
         const uint32_t insts[2] = { 1u, 0u };
         for (int i = 0; i < 2; i++) {
             uint32_t inst = insts[i];
@@ -92,14 +99,14 @@ struct Server {
             put32le(ctrl + 12, kLocalNode);
             put32le(ctrl + 16, kTqftpPort);
             sendQrtrV1(kQrtrTypeNewServer, kLocalNode, kQrtrPortCtrl,
-                       kModemNode, kQrtrPortCtrl, ctrl, sizeof(ctrl));
+                       kQrtrNodeBcast, kQrtrPortCtrl, ctrl, sizeof(ctrl));
         }
-        if (logf) logf(6, "tqftp: published svc=4096 port=0x%x to modem", kTqftpPort);
+        if (logf) logf(6, "tqftp: published svc=4096 port=0x%x (pub#%u)", kTqftpPort, pubCnt);
     }
 
     void closeTransfer() {
         if (fileBuf) {
-            IOFree(fileBuf, fileSz);
+            IOFree(fileBuf, fileSz ? fileSz : 1u);
             fileBuf = nullptr;
         }
         fileSz = 0;
@@ -174,9 +181,10 @@ struct Server {
         const char *mode = reinterpret_cast<const char *>(pl + pos);
         pos += strnlen(mode, len - pos) + 1;
 
-        // Parse optional RFC 2347 options
-        uint32_t reqBlk = 512;
+        // Parse optional RFC 2347 + linux-msm/tqftpserv options
+        uint32_t reqBlk = 512, reqTimeout = 1000, reqRsize = 0, reqSeek = 0;
         bool wantBlk = false, wantTsize = false, wantWsize = false;
+        bool wantTimeout = false, wantRsize = false, wantSeek = false;
         while (pos < len) {
             const char *opt = reinterpret_cast<const char *>(pl + pos);
             size_t olen = strnlen(opt, len - pos);
@@ -192,6 +200,15 @@ struct Server {
                 wantTsize = true;
             } else if (eqNoCase(opt, "wsize")) {
                 wantWsize = true;
+            } else if (eqNoCase(opt, "timeoutms")) {
+                reqTimeout = parseU32(val);
+                wantTimeout = true;
+            } else if (eqNoCase(opt, "rsize")) {
+                reqRsize = parseU32(val);
+                wantRsize = true;
+            } else if (eqNoCase(opt, "seek")) {
+                reqSeek = parseU32(val);
+                wantSeek = true;
             }
         }
 
@@ -218,21 +235,26 @@ struct Server {
             sendError(sn, sp, kTqftpPort, 1, "File not found");
             return;
         }
-        // Shrink to exact file size
-        fileBuf = static_cast<uint8_t *>(IOMalloc(got));
+        // Apply optional seek/rsize slice (used by MPSS ELF segment reads)
+        size_t sliceOff = (wantSeek && reqSeek < got) ? size_t(reqSeek) : (wantSeek ? got : 0);
+        size_t sliceLen = got - sliceOff;
+        if (wantRsize && reqRsize < sliceLen) sliceLen = size_t(reqRsize);
+        // Shrink to exact transfer size
+        size_t allocSz = sliceLen ? sliceLen : 1u;
+        fileBuf = static_cast<uint8_t *>(IOMalloc(allocSz));
         if (!fileBuf) { IOFree(tmp, kMaxFile); sendError(sn, sp, kTqftpPort, 3, "oom"); return; }
-        memcpy(fileBuf, tmp, got);
+        if (sliceLen) memcpy(fileBuf, tmp + sliceOff, sliceLen);
         IOFree(tmp, kMaxFile);
-        fileSz = got;
+        fileSz = sliceLen;
         peerNode = sn;
         peerPort = sp;
         blkSize = reqBlk;
         active = true;
         snprintf(curName, sizeof(curName), "%s", base);
-        if (logf) logf(6, "tqftp: loaded image/%s (%zu B), blk=%u", base, got, blkSize);
+        if (logf) logf(6, "tqftp: loaded image/%s (%zu B, slice=%zu@%zu), blk=%u", base, got, sliceLen, sliceOff, blkSize);
 
-        if (wantBlk || wantTsize || wantWsize) {
-            uint8_t oack[128] = {};
+        if (wantBlk || wantTsize || wantWsize || wantTimeout || wantRsize || wantSeek) {
+            uint8_t oack[192] = {};
             put16be(oack + 0, 6u); // TFTP OACK
             size_t o = 2;
             auto addOpt = [&](const char *k, uint32_t v) {
@@ -245,8 +267,11 @@ struct Server {
                 }
             };
             if (wantBlk) addOpt("blksize", blkSize);
+            if (wantTimeout) addOpt("timeoutms", reqTimeout);
             if (wantTsize) addOpt("tsize", uint32_t(fileSz));
             if (wantWsize) addOpt("wsize", 1u);
+            if (wantRsize) addOpt("rsize", uint32_t(fileSz));
+            if (wantSeek) addOpt("seek", uint32_t(sliceOff));
             curBlock = 0;
             sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, oack, o);
         } else {
@@ -271,6 +296,17 @@ struct Server {
             sn = rd16le(b + 8); sp = rd16le(b + 10);
             dn = rd16le(b + 12); dp = rd16le(b + 14);
         } else {
+            return false;
+        }
+        // Re-announce tqftpserv whenever remote node sends HELLO, PING, or NEW_LOOKUP.
+        // Return false so ath10k / nw_qrtr_rx still receives these control packets too!
+        if (type == kQrtrTypeHello || type == kQrtrTypePing || type == kQrtrTypeNewLookup) {
+            if (type == kQrtrTypeNewLookup && hl + 12 <= len && logf) {
+                uint32_t lsvc = rd32le(b + hl + 4);
+                uint32_t linst = rd32le(b + hl + 8);
+                logf(6, "tqftp: peer NEW_LOOKUP svc=0x%x inst=0x%x from %u:%x", lsvc, linst, sn, sp);
+            }
+            publish(true);
             return false;
         }
         if (type != kQrtrTypeData || (dp != kTqftpPort && dp != kTqftpXferPort))

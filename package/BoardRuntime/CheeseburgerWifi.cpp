@@ -737,10 +737,10 @@ static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
              gCeIrqCount, gNetStarted ? 1u : 0u,
              ms.mba_status, ms.segs_loaded);
     snprintf(cheeseburger_wifi_qrtr, sizeof(cheeseburger_wifi_qrtr),
-             "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u tftp=%u/%u/%u",
+             "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u tftp=%u/%u/%u/%u",
              nw_qrtr_diag[0], nw_qrtr_diag[1], nw_qrtr_diag[2], nw_qrtr_diag[3],
              nw_qrtr_diag[4], nw_qrtr_diag[5], nw_qrtr_diag[6], nw_qrtr_diag[7],
-             gTqftp.rrqCnt, gTqftp.doneCnt, gTqftp.errCnt);
+             gTqftp.pubCnt, gTqftp.rrqCnt, gTqftp.doneCnt, gTqftp.errCnt);
 }
 
 static inline void wifiStep(const char *tag) {
