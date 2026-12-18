@@ -676,6 +676,7 @@ static void glinkRxBridge(const void *pkt, size_t len) {
         cheeseburger_bootlog_step(tag);
     }
     // Log ALL QRTR control packets (NEW_SERVER/DEL_SERVER/NEW_LOOKUP/DEL_LOOKUP) without 32-pkt cap
+    bool dropNonWlfwSrv = false;
     if (b && len >= 52 && b[0] == 1) {
         uint32_t t = le32(b + 4);
         if (t == 4u || t == 5u || t == 10u || t == 11u) {
@@ -683,6 +684,11 @@ static void glinkRxBridge(const void *pkt, size_t len) {
             uint32_t snode = le32(b + 44), sport = le32(b + 48);
             wifiLogfImpl(6, "qrtr-ctrl#%u t=%u cmd=%u svc=0x%x inst=0x%x @%u:%x",
                          n, t, cmd, svc, inst, snode, sport);
+            // nw_qrtr.c has MAX_SRV=32; MSM8998 MPSS advertises 36+ cellular services before WLFW (0x45),
+            // which overflows g_srv[32] and silently drops WLFW! Only forward WLFW (0x45) server events.
+            if ((t == 4u || t == 5u) && svc != 0x45u) {
+                dropNonWlfwSrv = true;
+            }
         }
     }
     if (gQrtrSrvEnabled) {
@@ -690,6 +696,7 @@ static void glinkRxBridge(const void *pkt, size_t len) {
         if (gTqftp.interceptRx(pkt, len)) return;
         if (gPdMapper.interceptRx(pkt, len)) return;
     }
+    if (dropNonWlfwSrv) return;
     nw_qrtr_glink_rx(pkt, len);
 }
 
