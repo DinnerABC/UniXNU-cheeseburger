@@ -600,6 +600,8 @@ struct DmaArena {
         __asm__ volatile("dsb sy" ::: "memory");
         uint32_t cnt = ++mapCount;
         if (cnt == 1u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost1");
+        else if (cnt == 2u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost2");
+        else if (cnt == 10u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost10");
         else if (cnt == 2750u && &cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-rxpost-ok");
         return pa + off;
     }
@@ -736,6 +738,8 @@ static void ceIrqHandler(void *ctx) {
         if (miscIe & kWcnCeMiscIeMask) {
             wr32(gWcnMmio, ceBase + kWcnCeMiscIeOff, miscIe & ~kWcnCeMiscIeMask);
         }
+        // Flush posted MMIO disable writes before ArmCpu::interrupt() issues ICC_EOIR1_EL1.
+        (void)rd32(gWcnMmio, ceBase + kWcnCeHostIeOff);
     } else {
         // Spurious SPI before WCN3990 is clocked: mask in GICD instead of touching MMIO.
         maskCeSpiGicd(idx);
@@ -750,7 +754,9 @@ static void ceIrqHandler(void *ctx) {
         maskCeSpiGicd(idx);
     }
     __atomic_fetch_add(&gCeIrqCount, 1u, __ATOMIC_RELAXED);
-    thread_wakeup(&gWakeEvent);
+    // NEVER call thread_wakeup() here: ArmCpu::interrupt() runs in primary IRQ context
+    // with interrupts masked before EOI; acquiring waitq/thread_lock here deadlocks or panics CPU0.
+    // The worker thread drains gPendingCeMask via platPoll()/main loop (<=10ms).
 }
 
 static void drainPendingIrqs() {
