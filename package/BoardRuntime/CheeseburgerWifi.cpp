@@ -20,6 +20,7 @@
 #include "CheeseburgerModem.h"
 #include "CheeseburgerTqftp.h"
 #include "CheeseburgerRmtfs.h"
+#include "CheeseburgerPdMapper.h"
 #include "CheeseburgerWifiBdwlan.h"
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
@@ -660,22 +661,34 @@ static void drainPendingIrqs() {
 
 static CbTqftp::Server gTqftp;
 static CbRmtfs::Server gRmtfs;
+static CbPdMapper::Server gPdMapper;
 
 static bool gQrtrSrvEnabled = false;
 static uint32_t gRxPktCount = 0;
 
 static void glinkRxBridge(const void *pkt, size_t len) {
     uint32_t n = ++gRxPktCount;
+    const uint8_t *b = static_cast<const uint8_t *>(pkt);
     if (n >= 4 && n <= 8 && &cheeseburger_bootlog_step) {
         char tag[32];
-        const uint8_t *b = static_cast<const uint8_t *>(pkt);
         uint32_t t = (b && len >= 8) ? (b[0] == 1 ? b[4] : b[1]) : 0;
         snprintf(tag, sizeof(tag), "qrtr-rx-%u-t%u", n, t);
         cheeseburger_bootlog_step(tag);
     }
+    // Log ALL QRTR control packets (NEW_SERVER/DEL_SERVER/NEW_LOOKUP/DEL_LOOKUP) without 32-pkt cap
+    if (b && len >= 52 && b[0] == 1) {
+        uint32_t t = le32(b + 4);
+        if (t == 4u || t == 5u || t == 10u || t == 11u) {
+            uint32_t cmd = le32(b + 32), svc = le32(b + 36), inst = le32(b + 40);
+            uint32_t snode = le32(b + 44), sport = le32(b + 48);
+            wifiLogfImpl(6, "qrtr-ctrl#%u t=%u cmd=%u svc=0x%x inst=0x%x @%u:%x",
+                         n, t, cmd, svc, inst, snode, sport);
+        }
+    }
     if (gQrtrSrvEnabled) {
         if (gRmtfs.interceptRx(pkt, len)) return;
         if (gTqftp.interceptRx(pkt, len)) return;
+        if (gPdMapper.interceptRx(pkt, len)) return;
     }
     nw_qrtr_glink_rx(pkt, len);
 }
@@ -924,6 +937,9 @@ static void wifiWorkerThread(void *, wait_result_t) {
 
         gTqftp.glinkTx = cb_modem_glink_tx;
         gTqftp.logf = wifiLogfImpl;
+
+        gPdMapper.glinkTx = cb_modem_glink_tx;
+        gPdMapper.logf = wifiLogfImpl;
     }
 
     // Stage 6: Steady-state worker loop (pumps GLINK + CE IRQs + ath10k/mac80211/cfg80211 + starts WifiNet)
