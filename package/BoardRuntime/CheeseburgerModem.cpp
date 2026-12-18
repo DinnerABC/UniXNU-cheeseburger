@@ -190,6 +190,7 @@ static struct {
     bool ssr = false;
     bool ack = false;
     bool ipaAnswered = false;
+    bool handoverDone = false;
     uint32_t lastBits = 0xffffffffu;
     uint32_t lastIpa = 0xffffffffu;
 } gSmp2p;
@@ -329,6 +330,15 @@ static void smp2pPoll() {
                 gSmp2p.lastBits = val;
                 if (gCb.logf) gCb.logf(6, "smp2p: slave-kernel=0x%x (fatal=%u rdy=%u ho=%u)",
                                        val, val & 1u, (val >> 1) & 1u, (val >> 2) & 1u);
+            }
+            if ((val & 4u) && !gSmp2p.handoverDone && gCb.rpm_send) {
+                gSmp2p.handoverDone = true;
+                // Withdraw proxy votes at handover per Linux qcom_q6v5_mss.c & Trogdor-ipadOS
+                gCb.rpm_send(0x306b6c63u, 1, 0x54415453u, 0); // ModemQDSS = 0
+                gCb.rpm_send(0x306b6c63u, 0, 0x62616e45u, 0); // ModemXO = 0
+                gCb.rpm_send(0x786d7772u, 0, 0x6c766c76u, 0); // mx = 0
+                gCb.rpm_send(0x78637772u, 0, 0x6c766c76u, 0); // cx = 0
+                if (gCb.logf) gCb.logf(6, "smp2p: handover proxy votes withdrawn");
             }
         } else if (strcmp(name, "ipa") == 0) {
             if (val != gSmp2p.lastIpa) {
