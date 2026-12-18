@@ -928,12 +928,13 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         if (mv == 3) { metaOk = true; break; }
         IOSleep(1);
     }
-    scmAssignSingle(metaPa, 65536, metaOwner, kVmidHlos);
-    metaDesc->complete();
-    OSSafeReleaseNULL(metaDesc);
     if (!metaOk) {
         gSt.err = -114;
         log(3, "modem: metadata auth failed status=0x%x", gSt.mba_status);
+        if (scmAssignSingle(metaPa, 65536, metaOwner, kVmidHlos) == 0) {
+            metaDesc->complete();
+            OSSafeReleaseNULL(metaDesc);
+        }
         IOFree(mdtCopy, mdtLen);
         IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
@@ -1050,8 +1051,17 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         if (st) *st = gSt;
         return gSt.err;
     }
-    // Reclaim MBA region back to HLOS
+    // Reclaim MBA region and modem.mdt metadata ONLY AFTER MBA auth == 4.
+    // Never release metaDesc back to XNU's allocator unless SCM MP_ASSIGN->HLOS returns 0,
+    // otherwise XNU will later allocate an MSS-owned page and trigger a silent HYP Stage-2 hang!
     scmAssignSingle(kMbaPhys, kMbaSize, mbaOwner, kVmidHlos);
+    int metaReclaimRc = scmAssignSingle(metaPa, 65536, metaOwner, kVmidHlos);
+    if (metaReclaimRc == 0) {
+        metaDesc->complete();
+        OSSafeReleaseNULL(metaDesc);
+    } else {
+        log(4, "modem: metaPa=0x%llx reclaim rc=%d (kept wired)", metaPa, metaReclaimRc);
+    }
 
     // 9. Wait for Modem to publish SMEM GLINK RX FIFO (item 480) up to 8s
     gSt.stage = 9;
