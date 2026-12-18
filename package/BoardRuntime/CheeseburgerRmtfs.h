@@ -114,7 +114,7 @@ struct Server {
         return rc == 0;
     }
 
-    void publish(bool force = false) {
+    void publish(uint32_t dstNode = 0u, bool force = false) {
         if ((!force && published) || !glinkTx) return;
         published = true;
         uint8_t ctrl[20] = {};
@@ -124,8 +124,8 @@ struct Server {
         put32le(ctrl + 12, kLocalNode);
         put32le(ctrl + 16, kRmtfsPort);
         sendQrtrV1(kQrtrTypeNewServer, kLocalNode, kQrtrPortCtrl,
-                   kQrtrNodeBcast, kQrtrPortCtrl, ctrl, sizeof(ctrl));
-        if (logf) logf(6, "rmtfs: published svc=14 inst=1 port=0x%x", kRmtfsPort);
+                   dstNode, kQrtrPortCtrl, ctrl, sizeof(ctrl));
+        if (logf) logf(6, "rmtfs: published svc=14 inst=1 port=0x%x -> node %u", kRmtfsPort, dstNode);
     }
 
     bool ensureDma() {
@@ -371,9 +371,10 @@ struct Server {
                     uint32_t secAddr = rd32le(ioPtr + i * 12 + 0);
                     uint32_t physOff = rd32le(ioPtr + i * 12 + 4);
                     uint32_t numSec  = rd32le(ioPtr + i * 12 + 8);
+                    uint64_t relBase = (uint64_t(physOff) >= dmaPa) ? (uint64_t(physOff) - dmaPa) : uint64_t(physOff);
                     for (uint32_t s = 0; s < numSec; ++s) {
                         uint64_t byteOff = uint64_t(secAddr + s) * kSectorSize;
-                        uint64_t dstOff  = uint64_t(physOff) + uint64_t(s) * kSectorSize;
+                        uint64_t dstOff  = relBase + uint64_t(s) * kSectorSize;
                         if (dstOff + kSectorSize > kRmtfsMemSize) { ok = false; break; }
                         if (byteOff + kSectorSize > c->sizeBytes) {
                             memset(dmaVa + dstOff, 0, kSectorSize);
@@ -421,7 +422,7 @@ struct Server {
             return false;
         }
         if (type == kQrtrTypeHello || type == kQrtrTypePing || type == kQrtrTypeNewLookup) {
-            publish(true);
+            publish(sn, true);
             return false;
         }
         if (type != kQrtrTypeData || dp != kRmtfsPort)

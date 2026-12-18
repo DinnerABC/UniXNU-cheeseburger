@@ -45,6 +45,11 @@ constexpr uint16_t kSmemGlinkTx   = 479;
 constexpr uint16_t kSmemGlinkRx   = 480;
 constexpr uint32_t kGlinkFifoSz   = 16384;
 
+// SMEM SMP2P items for APSS(0)<->Modem(1) (msm8998.dtsi: qcom,smem = <435>, <428>, mboxes = <&apcs_glb 14>)
+constexpr uint16_t kSmemSmp2pIn   = 435;
+constexpr uint16_t kSmemSmp2pOut  = 428;
+constexpr uint32_t kSmp2pMagic    = 0x504d5324u; // "$SMP"
+
 // GLINK commands
 enum GlinkCmd : uint16_t {
     kCmdVersion = 0, kCmdVersionAck = 1, kCmdOpen = 2, kCmdClose = 3,
@@ -174,6 +179,21 @@ static inline void glinkKick() {
     wr32(gIpc, 0x08, 1u << 15); // APCS IPC bit 15 = MPSS SMEM GLINK doorbell
 }
 
+static inline void smp2pKick() {
+    __asm__ volatile("dsb sy" ::: "memory");
+    wr32(gIpc, 0x08, 1u << 14); // APCS IPC bit 14 = MPSS SMP2P doorbell (msm8998.dtsi)
+}
+
+static struct {
+    uint32_t outOff = 0;
+    bool negotiated = false;
+    bool ssr = false;
+    bool ack = false;
+    bool ipaAnswered = false;
+    uint32_t lastBits = 0xffffffffu;
+    uint32_t lastIpa = 0xffffffffu;
+} gSmp2p;
+
 // Find or allocate uncached item in APSS(0)<->Modem(1) SMEM private partition
 static bool smemFindItem(uint16_t item, uint32_t &outOff, uint32_t &outSz) {
     if (!gPartOff || gPartSz < 32) return false;
@@ -245,6 +265,92 @@ static bool smemAllocItem(uint16_t item, uint32_t size, uint32_t &outOff, uint32
     outOff = gPartOff + uncached + 16;
     outSz = size;
     return true;
+}
+
+static void smp2pCreate() {
+    uint32_t outOff = 0, outSz = 0;
+    if (!smemAllocItem(kSmemSmp2pOut, 20u + 16u * 20u, outOff, outSz) || outSz < 20u + 16u * 20u)
+        return;
+    memset(gSmem.bytes() + outOff, 0, 20u + 16u * 20u);
+    wr32(gSmem, outOff + 0, kSmp2pMagic);
+    wr32(gSmem, outOff + 4, 1u << 8);             // SSR_ACK feature, version=0 until header ready
+    wr32(gSmem, outOff + 8, 0u | (1u << 16));     // local_pid=0 (APSS), remote_pid=1 (MPSS)
+    wr32(gSmem, outOff + 12, 16u);                // total=16, valid=0
+    __asm__ volatile("dsb sy" ::: "memory");
+    wr32(gSmem, outOff + 4, 2u | (1u << 8));      // version=2, SSR_ACK
+    smp2pKick();
+
+    static const char kNames[2][16] = { "master-kernel", "ipa" };
+    for (uint32_t e = 0; e < 2; ++e) {
+        memcpy(gSmem.bytes() + outOff + 20u + 20u * e, kNames[e], 16);
+        wr32(gSmem, outOff + 36u + 20u * e, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        wr32(gSmem, outOff + 12, 16u | ((e + 1u) << 16));
+    }
+    smp2pKick();
+    gSmp2p.outOff = outOff;
+}
+
+static void smp2pPoll() {
+    if (!gSmem.va || !gPartOff) return;
+    uint32_t inOff = 0, inSz = 0;
+    if (!smemFindItem(kSmemSmp2pIn, inOff, inSz) || inSz < 20u) return;
+    if (rd32(gSmem, inOff + 0) != kSmp2pMagic) return;
+
+    uint32_t inWord = rd32(gSmem, inOff + 4);
+    uint32_t inVer  = inWord & 0xffu;
+    uint32_t inFlags = rd32(gSmem, inOff + 16);
+    uint32_t valid = rd32(gSmem, inOff + 12) >> 16;
+    uint32_t out = gSmp2p.outOff;
+
+    if (out && !gSmp2p.negotiated) {
+        uint32_t outWord = rd32(gSmem, out + 4);
+        uint32_t outVer  = outWord & 0xffu;
+        if (inVer == outVer) {
+            uint32_t feat = (outWord >> 8) & (inWord >> 8);
+            wr32(gSmem, out + 4, outVer | (feat << 8));
+            gSmp2p.ssr = (feat & 1u) != 0;
+            gSmp2p.negotiated = true;
+            if (gCb.logf) gCb.logf(6, "smp2p: negotiated ver=%u feat=0x%x", outVer, feat);
+        } else if (inVer && inVer < outVer) {
+            wr32(gSmem, out + 4, inVer | (outWord & ~0xffu));
+            smp2pKick();
+            if (gCb.logf) gCb.logf(6, "smp2p: lowered ver=%u", inVer);
+        }
+    }
+
+    for (uint32_t e = 0; e < valid && e < 16u; ++e) {
+        char name[17] = {};
+        memcpy(name, gSmem.bytes() + inOff + 20u + 20u * e, 16);
+        uint32_t val = rd32(gSmem, inOff + 36u + 20u * e);
+        if (strcmp(name, "slave-kernel") == 0) {
+            gSt.smp2p_bits = val;
+            if (val != gSmp2p.lastBits) {
+                gSmp2p.lastBits = val;
+                if (gCb.logf) gCb.logf(6, "smp2p: slave-kernel=0x%x (fatal=%u rdy=%u ho=%u)",
+                                       val, val & 1u, (val >> 1) & 1u, (val >> 2) & 1u);
+            }
+        } else if (strcmp(name, "ipa") == 0) {
+            if (val != gSmp2p.lastIpa) {
+                gSmp2p.lastIpa = val;
+                if (gCb.logf) gCb.logf(6, "smp2p: modem ipa=0x%x", val);
+            }
+            if (out && (val & 1u) && !gSmp2p.ipaAnswered) {
+                wr32(gSmem, out + 36u + 20u * 1u, 3u); // clock valid (bit 0) | enabled (bit 1)
+                smp2pKick();
+                gSmp2p.ipaAnswered = true;
+                if (gCb.logf) gCb.logf(6, "smp2p: answered IPA clock query");
+            }
+        }
+    }
+
+    if (out && gSmp2p.negotiated && gSmp2p.ssr && ((inFlags & 1u) != 0) != gSmp2p.ack) {
+        gSmp2p.ack = !gSmp2p.ack;
+        uint32_t flags = rd32(gSmem, out + 16) & ~2u;
+        wr32(gSmem, out + 16, flags | (gSmp2p.ack ? 2u : 0u));
+        smp2pKick();
+        if (gCb.logf) gCb.logf(6, "smp2p: SSR restart ack=%u", gSmp2p.ack ? 1u : 0u);
+    }
 }
 
 static bool glinkTxCursor(uint32_t &head, uint32_t &tail) {
@@ -623,9 +729,10 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     }
     for (uint32_t p : kPorts) wr32(axi, p + 0, 0);
 
-    // Pre-allocate SMEM GLINK descriptor (478) & TX FIFO (479) while MPSS is in reset (zero race!)
+    // Pre-allocate SMEM GLINK descriptor (478), TX FIFO (479), and SMP2P outbound (428) while MPSS is in reset
     uint32_t descSz = 0, txSz = 0;
     if (gPartOff) {
+        smp2pCreate();
         smemAllocItem(kSmemGlinkDesc, 32, gGlink.descOff, descSz);
         smemAllocItem(kSmemGlinkTx, kGlinkFifoSz, gGlink.txFifoOff, txSz);
         gGlink.txFifoLen = txSz;
@@ -972,6 +1079,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     static const char kChan[] = "IPCRTR";
     bool sentOpen = false;
     for (unsigned ms = 0; ms < 4000; ms += 5) {
+        smp2pPoll();
         IOLockLock(gGlinkLock);
         for (int k = 0; k < 16; ++k) {
             if (glinkStepOnce(nullptr, 0, nullptr) <= 0) break;
@@ -1036,6 +1144,7 @@ int cb_modem_glink_tx(const void *pkt, size_t len) {
 
 void cb_modem_glink_poll(void (*rx_cb)(const void *pkt, size_t len)) {
     if (!gGlink.active || !gGlinkLock) return;
+    smp2pPoll();
     for (int k = 0; k < 32; ++k) {
         size_t rxLen = 0;
         IOLockLock(gGlinkLock);

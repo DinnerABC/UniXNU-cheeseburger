@@ -747,11 +747,11 @@ static void updateDiag(uint32_t topStage, int32_t topErr, uint32_t railsMask,
              topStage, topErr, railsMask, smmuSids, irqsAttached,
              ms.stage, ms.err, ms.glink_open, ms.glink_tx_cnt, ms.glink_rx_cnt);
     snprintf(cheeseburger_wifi_diag, sizeof(cheeseburger_wifi_diag),
-             "CB WIFI2 ath=%u/%d scans=%u bss=%u ceirq=%u net=%u mba=%x segs=%u",
+             "CB WIFI2 ath=%u/%d scans=%u bss=%u ceirq=%u net=%u mba=%x segs=%u smp2p=%x",
              nw_wifi_stats.stage, nw_wifi_stats.last_err,
              nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
              gCeIrqCount, gNetStarted ? 1u : 0u,
-             ms.mba_status, ms.segs_loaded);
+             ms.mba_status, ms.segs_loaded, ms.smp2p_bits);
     snprintf(cheeseburger_wifi_qrtr, sizeof(cheeseburger_wifi_qrtr),
              "CB WIFI3 qrtr=%u/%u v=%u t=%u cmd=%u svc=0x%x/0x%x wlfw=%u tftp=%u/%u/%u rmt=%u/%u/%u",
              nw_qrtr_diag[0], nw_qrtr_diag[1], nw_qrtr_diag[2], nw_qrtr_diag[3],
@@ -899,20 +899,19 @@ static void wifiWorkerThread(void *, wait_result_t) {
     }
     wifiStep("wifi-ath10k-up");
 
-    // Gate in-kernel QRTR servers (rmtfs/tqftpserv) behind cb-wifi-srv=1 (default 0)
-    // so cb-wifi=1 stays on the desktop-verified path while we inspect SMEM_SSR_REASON_MSS0.
-    uint32_t srvFlag = 0;
+    // Enable in-kernel QRTR rmtfs (svc=14) & tqftpserv (svc=4096) by default (disable via cb-wifi-srv=0).
+    // Per upstream Trogdor-ipadOS (coachz), do NOT send NEW_SERVER before Modem's HELLO; both servers
+    // announce directly to Modem's node upon receiving Modem's HELLO.
+    uint32_t srvFlag = 1;
     PE_parse_boot_argn("cb-wifi-srv", &srvFlag, sizeof(srvFlag));
     gQrtrSrvEnabled = (srvFlag != 0);
     if (gQrtrSrvEnabled) {
         gRmtfs.glinkTx = cb_modem_glink_tx;
         gRmtfs.scmAssign = scmAssignMemImpl;
         gRmtfs.logf = wifiLogfImpl;
-        gRmtfs.publish();
 
         gTqftp.glinkTx = cb_modem_glink_tx;
         gTqftp.logf = wifiLogfImpl;
-        gTqftp.publish();
     }
 
     // Stage 6: Steady-state worker loop (pumps GLINK + CE IRQs + ath10k/mac80211/cfg80211 + starts WifiNet)

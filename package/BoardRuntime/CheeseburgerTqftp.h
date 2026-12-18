@@ -86,25 +86,20 @@ struct Server {
         return rc == 0;
     }
 
-    void publish(bool force = false) {
+    void publish(uint32_t dstNode = 0u, bool force = false) {
         if ((!force && published) || !glinkTx) return;
         published = true;
         pubCnt++;
-        // Broadcast tqftpserv (service=4096, instance=1 & 0) to QRTR_NODE_BCAST:QRTR_PORT_CTRL
-        // per linux-msm/qrtr & linux-msm/tqftpserv protocol.
-        const uint32_t insts[2] = { 1u, 0u };
-        for (int i = 0; i < 2; i++) {
-            uint32_t inst = insts[i];
-            uint8_t ctrl[20] = {};
-            put32le(ctrl + 0, kQrtrTypeNewServer);
-            put32le(ctrl + 4, kTqftpService);
-            put32le(ctrl + 8, inst);
-            put32le(ctrl + 12, kLocalNode);
-            put32le(ctrl + 16, kTqftpPort);
-            sendQrtrV1(kQrtrTypeNewServer, kLocalNode, kQrtrPortCtrl,
-                       kQrtrNodeBcast, kQrtrPortCtrl, ctrl, sizeof(ctrl));
-        }
-        if (logf) logf(6, "tqftp: published svc=4096 port=0x%x (pub#%u)", kTqftpPort, pubCnt);
+        // Announce tqftpserv (service=4096, instance=1) directly to peer node control port on HELLO
+        uint8_t ctrl[20] = {};
+        put32le(ctrl + 0, kQrtrTypeNewServer);
+        put32le(ctrl + 4, kTqftpService);
+        put32le(ctrl + 8, 1u);
+        put32le(ctrl + 12, kLocalNode);
+        put32le(ctrl + 16, kTqftpPort);
+        sendQrtrV1(kQrtrTypeNewServer, kLocalNode, kQrtrPortCtrl,
+                   dstNode, kQrtrPortCtrl, ctrl, sizeof(ctrl));
+        if (logf) logf(6, "tqftp: published svc=4096 port=0x%x -> node %u (pub#%u)", kTqftpPort, dstNode, pubCnt);
     }
 
     void closeTransfer() {
@@ -309,7 +304,7 @@ struct Server {
                 uint32_t linst = rd32le(b + hl + 8);
                 logf(6, "tqftp: peer NEW_LOOKUP svc=0x%x inst=0x%x from %u:%x", lsvc, linst, sn, sp);
             }
-            publish(true);
+            publish(sn, true);
             return false;
         }
         if (type != kQrtrTypeData || (dp != kTqftpPort && dp != kTqftpXferPort))
