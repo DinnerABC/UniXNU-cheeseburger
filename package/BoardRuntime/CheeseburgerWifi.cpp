@@ -538,30 +538,62 @@ static int configureAnoc2SmmuBypass() {
     return configured;
 }
 
-// ---- 15 MiB Contiguous Sub-Page WC DMA Arena (< 4 GiB) + 1 MiB no-map WCN3990 MSA ----
+// ---- Multi-Chunk Sub-Page WC DMA Arena (< 4 GiB) + 1 MiB no-map WCN3990 MSA ----
 // WCN3990 MSA (1 MiB) is backed by unused no-map pil_slpi_region (0x94A00000) so
 // SCM MP_ASSIGN NEVER touches XNU kernel-managed RAM.
-// Sub-page 256-byte block granularity (4 KiB-aligned for >=4 KiB requests) matches
-// upstream sheng's arenaAlloc discipline and saves ~5 MiB across 2,746 RX buffers.
+// Because Wi-Fi bring-up runs AFTER desktop boot (when physical RAM is fragmented),
+// we allocate multiple smaller physically contiguous <4 GiB WC chunks (2 MiB down to
+// 64 KiB, 4 KiB-aligned) totaling up to 16 MiB instead of one monolithic 15 MiB block.
 struct DmaArena {
-    static constexpr uint64_t kMsaPhys    = 0x94A00000ULL;
-    static constexpr size_t kMsaBytes     = 1u * 1024u * 1024u;
-    static constexpr size_t kTotalBytes   = 15u * 1024u * 1024u;
-    static constexpr size_t kBlockSize    = 256u;
-    static constexpr size_t kTotalBlocks  = kTotalBytes / kBlockSize; // 61,440 blocks
-    static constexpr size_t kBitmapBytes  = (kTotalBlocks + 7u) / 8u;
-    static constexpr size_t kRunLenBytes  = kTotalBlocks * sizeof(uint16_t);
+    static constexpr uint64_t kMsaPhys     = 0x94A00000ULL;
+    static constexpr size_t kMsaBytes      = 1u * 1024u * 1024u;
+    static constexpr size_t kTargetBytes   = 16u * 1024u * 1024u;
+    static constexpr size_t kMinBytes      = 8u * 1024u * 1024u;
+    static constexpr size_t kBlockSize     = 256u;
+    static constexpr unsigned kMaxChunks   = 64u;
+
+    struct Chunk {
+        IOBufferMemoryDescriptor *desc = nullptr;
+        IOMemoryMap *dmaMap = nullptr;
+        uint8_t *va = nullptr;
+        uint64_t pa = 0;
+        size_t bytes = 0;
+        size_t blocks = 0;
+        uint8_t *bitmap = nullptr;
+        uint16_t *runBlocks = nullptr;
+        size_t nextHint = 0;
+
+        inline bool isUsed(size_t b) const { return (bitmap[b >> 3] & (1u << (b & 7u))) != 0; }
+        inline void setUsed(size_t b) { bitmap[b >> 3] |= uint8_t(1u << (b & 7u)); }
+        inline void clearUsed(size_t b) { bitmap[b >> 3] &= uint8_t(~(1u << (b & 7u))); }
+
+        bool findRun(size_t startFrom, size_t endAt, size_t need, size_t alignBlk, size_t &outStart) const {
+            size_t i = (startFrom + alignBlk - 1u) & ~(alignBlk - 1u);
+            while (i + need <= endAt) {
+                bool ok = true;
+                for (size_t j = 0; j < need; ++j) {
+                    if (isUsed(i + j)) {
+                        i = (i + j + alignBlk) & ~(alignBlk - 1u);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    outStart = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
 
     IOMemoryMap *msaMap = nullptr;
     uint8_t *msaVa = nullptr;
-    IOBufferMemoryDescriptor *desc = nullptr;
-    IOMemoryMap *dmaMap = nullptr;
     IOLock *lock = nullptr;
-    uint8_t *va = nullptr;
-    uint64_t pa = 0;
-    uint8_t *bitmap = nullptr;
-    uint16_t *runBlocks = nullptr;
-    size_t nextHint = 0;
+    Chunk chunks[kMaxChunks] = {};
+    unsigned chunkCount = 0;
+    unsigned lastAllocChunk = 0;
+    size_t totalBytes = 0;
     uint64_t liveBytes = 0;
     uint64_t peakBytes = 0;
     uint32_t allocCount = 0;
@@ -569,72 +601,118 @@ struct DmaArena {
     uint32_t mapCount = 0;
     bool msaUsed = false;
 
-    inline bool isUsed(size_t b) const { return (bitmap[b >> 3] & (1u << (b & 7u))) != 0; }
-    inline void setUsed(size_t b) { bitmap[b >> 3] |= uint8_t(1u << (b & 7u)); }
-    inline void clearUsed(size_t b) { bitmap[b >> 3] &= uint8_t(~(1u << (b & 7u))); }
+    bool allocChunk(size_t wantBytes) {
+        if (chunkCount >= kMaxChunks) return false;
+        IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut | kIOMemoryMapperNone,
+            wantBytes, 0x00000000FFFFF000ULL);
+        if (!d) return false;
+        if (d->prepare() != kIOReturnSuccess) { d->release(); return false; }
+        void *cachedVa = d->getBytesNoCopy();
+        IOByteCount span = 0;
+        uint64_t phys = d->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
+        if (!cachedVa || !phys || span < wantBytes || phys + wantBytes > 0x100000000ULL) {
+            d->complete(); d->release(); return false;
+        }
+        memset(cachedVa, 0, wantBytes);
+        dcacheCleanInv(cachedVa, wantBytes);
+
+        IOMemoryMap *m = d->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        if (!m) {
+            IODeviceMemory *dm = IODeviceMemory::withRange(phys, wantBytes);
+            m = dm ? dm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+            OSSafeReleaseNULL(dm);
+        }
+        if (!m) { d->complete(); d->release(); return false; }
+        uint8_t *virt = reinterpret_cast<uint8_t *>(m->getVirtualAddress());
+        if (!virt) { m->release(); d->complete(); d->release(); return false; }
+
+        size_t blks = wantBytes / kBlockSize;
+        size_t bmBytes = (blks + 7u) / 8u;
+        size_t rlBytes = blks * sizeof(uint16_t);
+        uint8_t *bm = static_cast<uint8_t *>(IOMalloc(bmBytes));
+        uint16_t *rl = static_cast<uint16_t *>(IOMalloc(rlBytes));
+        if (!bm || !rl) {
+            if (bm) IOFree(bm, bmBytes);
+            if (rl) IOFree(rl, rlBytes);
+            m->release(); d->complete(); d->release();
+            return false;
+        }
+        memset(bm, 0, bmBytes);
+        memset(rl, 0, rlBytes);
+
+        Chunk &c = chunks[chunkCount++];
+        c.desc = d;
+        c.dmaMap = m;
+        c.va = virt;
+        c.pa = phys;
+        c.bytes = wantBytes;
+        c.blocks = blks;
+        c.bitmap = bm;
+        c.runBlocks = rl;
+        c.nextHint = 0;
+        totalBytes += wantBytes;
+        return true;
+    }
 
     bool init() {
         lock = IOLockAlloc();
-        bitmap = static_cast<uint8_t *>(IOMalloc(kBitmapBytes));
-        runBlocks = static_cast<uint16_t *>(IOMalloc(kRunLenBytes));
-        if (!lock || !bitmap || !runBlocks) return false;
-        memset(bitmap, 0, kBitmapBytes);
-        memset(runBlocks, 0, kRunLenBytes);
+        if (!lock) {
+            wifiLogfImpl(3, "dma-arena: IOLockAlloc failed");
+            return false;
+        }
 
         IODeviceMemory *mm = IODeviceMemory::withRange(kMsaPhys, kMsaBytes);
         msaMap = mm ? mm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
         OSSafeReleaseNULL(mm);
-        if (!msaMap) return false;
+        if (!msaMap) {
+            wifiLogfImpl(3, "dma-arena: MSA map failed @0x%llx", kMsaPhys);
+            return false;
+        }
         msaVa = reinterpret_cast<uint8_t *>(msaMap->getVirtualAddress());
-        if (!msaVa) return false;
+        if (!msaVa) {
+            wifiLogfImpl(3, "dma-arena: MSA VA null");
+            return false;
+        }
         memset(msaVa, 0, kMsaBytes);
         __asm__ volatile("dsb sy" ::: "memory");
 
-        desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-            kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut | kIOMemoryMapperNone,
-            kTotalBytes, 0x00000000FFF00000ULL);
-        if (!desc || desc->prepare() != kIOReturnSuccess) return false;
-        void *cachedVa = desc->getBytesNoCopy();
-        IOByteCount span = 0;
-        pa = desc->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
-        if (!cachedVa || !pa || span < kTotalBytes) return false;
-        memset(cachedVa, 0, kTotalBytes);
-        dcacheCleanInv(cachedVa, kTotalBytes);
-
-        dmaMap = desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-        if (!dmaMap) {
-            IODeviceMemory *dm = IODeviceMemory::withRange(pa, kTotalBytes);
-            dmaMap = dm ? dm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
-            OSSafeReleaseNULL(dm);
+        static const size_t kStepSizes[] = {
+            2u * 1024u * 1024u,
+            1u * 1024u * 1024u,
+            512u * 1024u,
+            256u * 1024u,
+            128u * 1024u,
+            64u * 1024u,
+        };
+        size_t maxChunk = 0, minChunk = SIZE_MAX;
+        size_t stepIdx = 0;
+        while (totalBytes < kTargetBytes && chunkCount < kMaxChunks && stepIdx < (sizeof(kStepSizes) / sizeof(kStepSizes[0]))) {
+            size_t want = kStepSizes[stepIdx];
+            if (totalBytes + want > kTargetBytes && stepIdx + 1 < (sizeof(kStepSizes) / sizeof(kStepSizes[0]))) {
+                stepIdx++;
+                continue;
+            }
+            if (allocChunk(want)) {
+                if (want > maxChunk) maxChunk = want;
+                if (want < minChunk) minChunk = want;
+            } else {
+                stepIdx++;
+            }
         }
-        if (!dmaMap) return false;
-        va = reinterpret_cast<uint8_t *>(dmaMap->getVirtualAddress());
-        if (!va) return false;
         __asm__ volatile("dsb sy" ::: "memory");
+        if (totalBytes < kMinBytes || chunkCount == 0) {
+            wifiLogfImpl(3, "dma-arena: insufficient DMA memory (%zuKiB in %u chunks, need >=%zuKiB)",
+                         totalBytes >> 10, chunkCount, kMinBytes >> 10);
+            return false;
+        }
+        wifiLogfImpl(6, "dma-arena: ready %zuKiB in %u chunks (max=%zuKiB min=%zuKiB)",
+                     totalBytes >> 10, chunkCount, maxChunk >> 10, minChunk >> 10);
         return true;
     }
 
-    bool findRun(size_t startFrom, size_t endAt, size_t need, size_t alignBlk, size_t &outStart) const {
-        size_t i = (startFrom + alignBlk - 1u) & ~(alignBlk - 1u);
-        while (i + need <= endAt) {
-            bool ok = true;
-            for (size_t j = 0; j < need; ++j) {
-                if (isUsed(i + j)) {
-                    i = (i + j + alignBlk) & ~(alignBlk - 1u);
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
-                outStart = i;
-                return true;
-            }
-        }
-        return false;
-    }
-
     void *alloc(size_t n, uint64_t *bus) {
-        if (!va || !n) return nullptr;
+        if (!chunkCount || !n) return nullptr;
         IOLockLock(lock);
         if (n == kMsaBytes && !msaUsed && msaVa) {
             msaUsed = true;
@@ -645,72 +723,91 @@ struct DmaArena {
             return msaVa;
         }
         size_t need = (n + kBlockSize - 1u) / kBlockSize;
-        if (need == 0 || need > 65535u || need > kTotalBlocks) {
+        if (need == 0 || need > 65535u) {
             oomCount++;
             IOLockUnlock(lock);
             return nullptr;
         }
-        // Keep >=4 KiB allocations (CE/HTT rings, coherent tables) 4 KiB-aligned
         size_t alignBlk = (n >= 4096u) ? (4096u / kBlockSize) : 1u;
-        size_t start = 0;
-        bool found = findRun(nextHint, kTotalBlocks, need, alignBlk, start);
-        if (!found && nextHint > 0) {
-            found = findRun(0, kTotalBlocks, need, alignBlk, start);
-        }
-        if (!found) {
-            oomCount++;
-            uint32_t ooms = oomCount;
-            uint64_t live = liveBytes;
-            IOLockUnlock(lock);
-            if (ooms <= 4) {
-                wifiLogfImpl(3, "dma oom req=%zu live=%lluKiB peak=%lluKiB",
-                             n, static_cast<unsigned long long>(live >> 10),
-                             static_cast<unsigned long long>(peakBytes >> 10));
+        for (unsigned k = 0; k < chunkCount; ++k) {
+            unsigned ci = (lastAllocChunk + k) % chunkCount;
+            Chunk &c = chunks[ci];
+            if (need > c.blocks) continue;
+            size_t start = 0;
+            bool found = c.findRun(c.nextHint, c.blocks, need, alignBlk, start);
+            if (!found && c.nextHint > 0) {
+                found = c.findRun(0, c.blocks, need, alignBlk, start);
             }
-            return nullptr;
+            if (!found) continue;
+            for (size_t j = 0; j < need; ++j) c.setUsed(start + j);
+            c.runBlocks[start] = uint16_t(need);
+            c.nextHint = (start + need < c.blocks) ? (start + need) : 0;
+            lastAllocChunk = ci;
+            size_t bytes = need * kBlockSize;
+            liveBytes += bytes;
+            if (liveBytes > peakBytes) peakBytes = liveBytes;
+            allocCount++;
+            uint8_t *p = c.va + start * kBlockSize;
+            memset(p, 0, bytes);
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (bus) *bus = c.pa + start * kBlockSize;
+            IOLockUnlock(lock);
+            return p;
         }
-        for (size_t j = 0; j < need; ++j) setUsed(start + j);
-        runBlocks[start] = uint16_t(need);
-        nextHint = (start + need < kTotalBlocks) ? (start + need) : 0;
-        size_t bytes = need * kBlockSize;
-        liveBytes += bytes;
-        if (liveBytes > peakBytes) peakBytes = liveBytes;
-        allocCount++;
-        uint8_t *p = va + start * kBlockSize;
-        memset(p, 0, bytes);
-        __asm__ volatile("dsb sy" ::: "memory");
-        if (bus) *bus = pa + start * kBlockSize;
+        oomCount++;
+        uint32_t ooms = oomCount;
+        uint64_t live = liveBytes;
         IOLockUnlock(lock);
-        return p;
+        if (ooms <= 4) {
+            wifiLogfImpl(3, "dma oom req=%zu live=%lluKiB peak=%lluKiB total=%zuKiB",
+                         n, static_cast<unsigned long long>(live >> 10),
+                         static_cast<unsigned long long>(peakBytes >> 10),
+                         totalBytes >> 10);
+        }
+        return nullptr;
     }
 
     void free(size_t n, void *p, uint64_t bus) {
         (void)n; (void)bus;
-        if (!va || !p) return;
+        if (!chunkCount || !p) return;
         IOLockLock(lock);
         if (msaVa && p == msaVa) { msaUsed = false; IOLockUnlock(lock); return; }
-        uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(va);
-        if (off >= kTotalBytes || (off & (kBlockSize - 1u)) != 0) { IOLockUnlock(lock); return; }
-        size_t idx = off / kBlockSize;
-        if (idx < kTotalBlocks && runBlocks[idx]) {
-            uint16_t cnt = runBlocks[idx];
-            runBlocks[idx] = 0;
-            for (uint16_t j = 0; j < cnt && idx + j < kTotalBlocks; ++j) clearUsed(idx + j);
-            size_t bytes = size_t(cnt) * kBlockSize;
-            liveBytes = (liveBytes >= bytes) ? (liveBytes - bytes) : 0;
-            if (idx < nextHint) nextHint = idx;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        for (unsigned ci = 0; ci < chunkCount; ++ci) {
+            Chunk &c = chunks[ci];
+            uintptr_t base = reinterpret_cast<uintptr_t>(c.va);
+            if (addr < base || addr >= base + c.bytes) continue;
+            uintptr_t off = addr - base;
+            if ((off & (kBlockSize - 1u)) != 0) break;
+            size_t idx = off / kBlockSize;
+            if (idx < c.blocks && c.runBlocks[idx]) {
+                uint16_t cnt = c.runBlocks[idx];
+                c.runBlocks[idx] = 0;
+                for (uint16_t j = 0; j < cnt && idx + j < c.blocks; ++j) c.clearUsed(idx + j);
+                size_t bytes = size_t(cnt) * kBlockSize;
+                liveBytes = (liveBytes >= bytes) ? (liveBytes - bytes) : 0;
+                if (idx < c.nextHint) c.nextHint = idx;
+            }
+            break;
         }
         IOLockUnlock(lock);
     }
 
     uint64_t map(void *p, size_t n, int dir) {
         (void)dir;
-        if (!va || !p) return 0;
-        uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(va);
-        if (off >= kTotalBytes || off + n > kTotalBytes) return 0;
-        __asm__ volatile("dsb sy" ::: "memory");
-        mapCount++;
-        return pa + off;
+        if (!chunkCount || !p) return 0;
+        uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        for (unsigned ci = 0; ci < chunkCount; ++ci) {
+            const Chunk &c = chunks[ci];
+            uintptr_t base = reinterpret_cast<uintptr_t>(c.va);
+            if (addr < base || addr >= base + c.bytes) continue;
+            uintptr_t off = addr - base;
+            if (off + n > c.bytes) return 0;
+            __asm__ volatile("dsb sy" ::: "memory");
+            mapCount++;
+            return c.pa + off;
+        }
+        return 0;
     }
 
     void sync(uint64_t bus, size_t n, int dir) {
@@ -743,7 +840,7 @@ static void platFree(void *ptr) {
 static uint8_t gBoardMac[6] = { 0x02, 0x15, 0x89, 0x98, 0x39, 0x90 };
 static char gWlanMacText[48] = "Intf0MacAddress=021589983990\n";
 
-static void loadChosenMac() {
+static void loadAndPublishMac() {
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     if (chosen) {
         OSData *d = OSDynamicCast(OSData, chosen->getProperty("mac-address-wifi0"));
@@ -752,8 +849,16 @@ static void loadChosenMac() {
             if ((m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0 && !(m[0] & 1)) {
                 memcpy(gBoardMac, m, 6);
             }
+        } else {
+            chosen->setProperty("mac-address-wifi0", gBoardMac, sizeof(gBoardMac));
         }
         chosen->release();
+    }
+    if (IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane)) {
+        if (!wlan->getProperty("local-mac-address")) {
+            wlan->setProperty("local-mac-address", gBoardMac, sizeof(gBoardMac));
+        }
+        wlan->release();
     }
     snprintf(gWlanMacText, sizeof(gWlanMacText),
              "Intf0MacAddress=%02X%02X%02X%02X%02X%02X\n",
@@ -1087,9 +1192,9 @@ static void wifiWorkerThread(void *, wait_result_t) {
     uint32_t touchSmmu = 0;
     PE_parse_boot_argn("cb-wifi-smmu", &touchSmmu, sizeof(touchSmmu));
 
+    loadAndPublishMac();
     CbModemStatus ms{};
     waitForDesktopReady(ms);
-    loadChosenMac();
 
     uint32_t railsMask = 0;
     int smmuSids = 0, irqsAttached = 0;
@@ -1149,11 +1254,16 @@ static void wifiWorkerThread(void *, wait_result_t) {
     wifiLogfImpl(6, "stage 3 ok: MPSS booted glink_open=%u", ms.glink_open);
     if (maxStage < 4) return;
 
-    // Stage 4: Map WCN3990 MMIO + sub-page WC DMA arena + optional CE SPIs
-    wifiLogfImpl(6, "stage 4: mapping WCN3990 MMIO + 15MiB sub-page DMA arena");
-    if (!mapWin(gWcnMmio, kWcnMmioPa, kWcnMmioSz) || !gDma.init()) {
-        updateDiag(5, -5, railsMask, smmuSids, 0, ms);
-        wifiLogfImpl(3, "stage 4 failed: WCN3990 MMIO or DMA arena");
+    // Stage 4: Map WCN3990 MMIO + multi-chunk sub-page WC DMA arena + optional CE SPIs
+    wifiLogfImpl(6, "stage 4: mapping WCN3990 MMIO + multi-chunk WC DMA arena");
+    if (!mapWin(gWcnMmio, kWcnMmioPa, kWcnMmioSz)) {
+        updateDiag(5, -51, railsMask, smmuSids, 0, ms);
+        wifiLogfImpl(3, "stage 4 failed: WCN3990 MMIO map @0x%llx", kWcnMmioPa);
+        return;
+    }
+    if (!gDma.init()) {
+        updateDiag(5, -52, railsMask, smmuSids, 0, ms);
+        wifiLogfImpl(3, "stage 4 failed: DMA arena init");
         return;
     }
     mapWin(gGicd, kGicdPa, kGicdSz);
