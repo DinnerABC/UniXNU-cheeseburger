@@ -155,11 +155,11 @@ static int scmAssignMemImpl(uint64_t memAddr, size_t memSz, uint64_t *srcvm,
                             const int *dstVmids, const int *dstPerms, unsigned int dstCnt) {
     if (!gScmVa || !srcvm || !dstVmids || !dstPerms || !dstCnt || dstCnt > 4) return -22;
     IOLockLock(gScmLock);
-    // Layout in 4 KiB scratch:
+    // Exact Linux qcom_scm.c / BasebandSecure.h layout in 4 KiB contiguous scratch:
     //   [0x000] mem_prot_info: { u64 addr, u64 size } (16 B)
-    //   [0x040] src_vmids: u32[4]
-    //   [0x080] dst_perms: { u64 vmid, u64 perm, u64 ctx, u64 ctx_sz }[4] (32 B each)
-    //   [0x180] ext_args:  u64[8] (indirect SMC args 4..7)
+    //   [0x040] src_vmids:     u32[4]                 (4 B each)
+    //   [0x080] dst_perms:     { u32 vmid, u32 perm, u64 ctx, u64 ctx_sz }[4] (24 B each!)
+    //   [0x180] ext_args:      u64[4] (indirect SMC64 args 3..6)
     memset(gScmVa, 0, 512);
     uint64_t *memInfo = reinterpret_cast<uint64_t *>(gScmVa + 0x000);
     memInfo[0] = memAddr;
@@ -172,43 +172,67 @@ static int scmAssignMemImpl(uint64_t memAddr, size_t memSz, uint64_t *srcvm,
         if (mask & (1ULL << v)) srcArr[srcCnt++] = v;
     }
 
-    uint64_t *dstArr = reinterpret_cast<uint64_t *>(gScmVa + 0x080);
     uint64_t newMask = 0;
     for (unsigned i = 0; i < dstCnt; ++i) {
-        dstArr[i * 4 + 0] = uint64_t(dstVmids[i]);
-        dstArr[i * 4 + 1] = uint64_t(dstPerms[i]);
-        dstArr[i * 4 + 2] = 0;
-        dstArr[i * 4 + 3] = 0;
+        uint8_t *ent = gScmVa + 0x080 + i * 24u;
+        put32(ent + 0, uint32_t(dstVmids[i]));
+        put32(ent + 4, uint32_t(dstPerms[i]));
+        // ent[8..23] = ctx (0), ctx_size (0)
         newMask |= (1ULL << uint32_t(dstVmids[i]));
     }
 
-    // ARM64 SCM_SIP_FNID(12, 22) with 7 args (arginfo = 0x1117: 7 args, RO/RO/RO/val/RO/val/val)
-    // Wait: SMC64 passes x1=arginfo, x2=arg0, x3=arg1, x4=arg2, x5=ext_args_pa (arg3..arg6)
     uint64_t *ext = reinterpret_cast<uint64_t *>(gScmVa + 0x180);
     ext[0] = uint64_t(srcCnt) * sizeof(uint32_t); // arg3: src_sz
     ext[1] = gScmPa + 0x080;                      // arg4: dst_pa
-    ext[2] = uint64_t(dstCnt) * 32ULL;            // arg5: dst_sz
+    ext[2] = uint64_t(dstCnt) * 24ULL;            // arg5: dst_sz (24 B per qcom_scm_vmperm!)
     ext[3] = 0;                                   // arg6: spare
     dcacheCleanInv(gScmVa, 512);
 
     WifiScmBackend backend;
-    QcomSecure::Registers r{};
-    // SMC64 SIP svc=0x0c cmd=0x16 -> 0xc2000c16
-    r.x[0] = 0xc2000c16ULL;
-    r.x[1] = 0x1117ULL;
-    r.x[2] = gScmPa + 0x000; // arg0: mem_info_pa
-    r.x[3] = 16ULL;          // arg1: mem_info_sz
-    r.x[4] = gScmPa + 0x040; // arg2: src_pa
-    r.x[5] = gScmPa + 0x180; // ext_args_pa
+    // Standard (yielding, non-fast) SMC64 SIP svc=12 (0x0c) cmd=22 (0x16) -> 0x42000c16
+    // (Bit 31 = 0 for STD/yielding call, Bit 30 = 1 for SMC64, Bits 29:24 = 0x02 for SIP)
+    QcomSecure::Registers orig{};
+    orig.x[0] = 0x42000c16ULL;
+    orig.x[1] = 0x1117ULL;
+    orig.x[2] = gScmPa + 0x000; // arg0: mem_info_pa
+    orig.x[3] = 16ULL;          // arg1: mem_info_sz
+    orig.x[4] = gScmPa + 0x040; // arg2: src_pa
+    orig.x[5] = gScmPa + 0x180; // ext_args_pa
+
     int rc = -1;
-    for (int retry = 0; retry < 32; ++retry) {
-        backend.smc(r);
-        int64_t st = static_cast<int64_t>(r.x[0]);
-        if (st == 1) { IOSleep(2); r.x[0] = 0xc2000001ULL; continue; } // INTERRUPTED -> retry
-        rc = (st == 0) ? 0 : int(st);
+    int32_t lastMon = 0;
+    uint64_t lastVal = 0;
+    for (unsigned busy = 0; busy <= 20; ++busy) {
+        uint64_t fn = orig.x[0], cookie = 0;
+        QcomSecure::Registers r{};
+        for (unsigned intr = 0; intr < 1024; ++intr) {
+            r = orig;
+            r.x[0] = fn;
+            r.x[6] = cookie;
+            backend.smc(r);
+            if (int32_t(r.x[0]) != 1) break; // 1 = QCOM_SCM_INTERRUPTED
+            fn = 1;
+            cookie = r.x[6];
+        }
+        lastMon = int32_t(r.x[0]);
+        lastVal = r.x[1];
+        if (lastMon == -12 && busy < 20) { // QCOM_SCM_V2_EBUSY
+            IOSleep(30);
+            continue;
+        }
+        if (lastMon == 0) {
+            rc = (lastVal == 0) ? 0 : int(lastVal);
+        } else {
+            rc = lastMon;
+        }
         break;
     }
-    if (rc == 0) *srcvm = newMask;
+    if (rc == 0) {
+        *srcvm = newMask;
+    } else {
+        wifiLogfImpl(3, "scm MP_ASSIGN(0x%llx,0x%zx) fail mon=%d val=0x%llx rc=%d",
+                     memAddr, memSz, lastMon, lastVal, rc);
+    }
     IOLockUnlock(gScmLock);
     return rc;
 }
