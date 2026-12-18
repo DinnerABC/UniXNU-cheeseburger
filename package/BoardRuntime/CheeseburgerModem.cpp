@@ -149,7 +149,7 @@ static IOLock *gGlinkLock = nullptr;
 
 // Retained SMEM + APCS IPC mappings for live GLINK
 static RegWin gSmem, gIpc;
-static uint32_t gPartOff = 0, gPartSz = 0;
+static uint32_t gPartOff = 0, gPartSz = 0, gPartLine = 64;
 
 // GLINK SMEM state
 struct GlinkState {
@@ -196,6 +196,28 @@ static bool smemFindItem(uint16_t item, uint32_t &outOff, uint32_t &outSz) {
             return true;
         }
         pos += 16 + gap + n;
+    }
+    // Also scan cached entries (grow downwards from end of partition; data precedes header)
+    uint32_t cached = le32(p + 16);
+    uint32_t line = gPartLine >= 8 ? gPartLine : 64u;
+    uint32_t hdrSz = (16u + line - 1u) & ~(line - 1u);
+    if (cached >= uncached && cached <= gPartSz) {
+        uint32_t cpos = gPartSz;
+        while (cpos > cached && cpos - cached >= hdrSz) {
+            uint32_t at = cpos - hdrSz;
+            const uint8_t *e = p + at;
+            if (le16(e) != 0xa5a5u) break;
+            uint16_t id = le16(e + 2);
+            uint32_t n = le32(e + 4);
+            uint16_t pad = le16(e + 8);
+            if (!n || n > at - cached || pad > n) break;
+            if (id == item) {
+                outOff = gPartOff + at - n;
+                outSz = n - pad;
+                return true;
+            }
+            cpos = at - n;
+        }
     }
     return false;
 }
@@ -542,7 +564,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         !mapWin(axi, kAxiBase, kAxiSize) ||
         !mapWin(q6, kQ6Base, kQ6Size) ||
         !mapWin(rmb, kRmbBase, kRmbSize) ||
-        !mapWin(gSmem, kSmemBase, kSmemSize) ||
+        !mapWin(gSmem, kSmemBase, kSmemSize, kIOMapWriteCombineCache) ||
         !mapWin(gIpc, kApcsIpcBase, kApcsIpcSize)) {
         gSt.err = -102;
         log(3, "modem: MMIO map failed");
@@ -557,24 +579,27 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     enableGccClk(gcc, 0x8a03c, 0, 0x8a03c, true);  // mss_snoc_axi
     enableGccClk(gcc, 0x8a004, 0, 0x8a004, true);  // mss_mnoc_bimc_axi
 
-    // Locate APSS(0)<->Modem(1) SMEM private partition
+    // Locate APSS(0)<->Modem(1) SMEM private partition (smem_ptable_entry is 48 bytes!)
     uint32_t toc = kSmemSize - 4096u;
     if (rd32(gSmem, toc) == 0x434f5424u) {
         uint32_t cnt = rd32(gSmem, toc + 8);
-        if (cnt > 64) cnt = 64;
+        if (cnt > 84) cnt = 84;
         for (uint32_t i = 0; i < cnt; ++i) {
-            uint32_t off = toc + 32 + i * 32;
+            uint32_t off = toc + 32u + i * 48u;
             uint32_t poff = rd32(gSmem, off + 0);
             uint32_t psz  = rd32(gSmem, off + 4);
             uint32_t hosts = rd32(gSmem, off + 12);
+            uint32_t cline = rd32(gSmem, off + 16);
             uint16_t h0 = uint16_t(hosts & 0xffffu), h1 = uint16_t(hosts >> 16);
-            if ((h0 == 0 && h1 == 1) || (h0 == 1 && h1 == 0)) {
+            if (psz >= 32 && ((h0 == 0 && h1 == 1) || (h0 == 1 && h1 == 0))) {
                 gPartOff = poff;
                 gPartSz = psz;
+                gPartLine = (cline >= 8 && cline <= 4096) ? cline : 64u;
                 break;
             }
         }
     }
+    log(6, "modem: SMEM part off=0x%x sz=0x%x line=%u", gPartOff, gPartSz, gPartLine);
 
     // 3. AXI halt + GCC_MSS_RESTART assert (ensure clean cold Q6 state)
     gSt.stage = 3;
