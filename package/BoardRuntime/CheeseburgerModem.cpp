@@ -32,8 +32,11 @@ constexpr uint32_t kApcsIpcSize  = 0x00001000U;
 
 constexpr uint64_t kModemPhys    = 0x8d000000ULL;
 constexpr uint32_t kModemSize    = 0x07000000U;
+constexpr uint64_t kMetaPhys     = 0x944f0000ULL; // 64 KiB no-map slot in unused pil_video_region (0x94000000..0x94500000)
+constexpr uint32_t kMetaSize     = 0x00010000U;
 constexpr uint64_t kMbaPhys      = 0x94500000ULL;
 constexpr uint32_t kMbaSize      = 0x00200000U;
+constexpr uint64_t kTcsrMutex3   = 0x01f43000ULL; // SMEM HW spinlock (tcsr_mutex 3, msm8998.dtsi)
 
 constexpr int kVmidHlos = 3;
 constexpr int kVmidMss  = 15;
@@ -246,12 +249,26 @@ static bool smemFindItem(uint16_t item, uint32_t &outOff, uint32_t &outSz) {
 static bool smemAllocItem(uint16_t item, uint32_t size, uint32_t &outOff, uint32_t &outSz) {
     if (smemFindItem(item, outOff, outSz)) return true;
     if (!gPartOff || gPartSz < 64) return false;
+    RegWin mtx;
+    bool locked = false;
+    if (mapWin(mtx, kTcsrMutex3, 0x1000)) {
+        for (unsigned tries = 0; tries < 2000; ++tries) {
+            wr32(mtx, 0, 1u); // HLOS_PID = 1
+            if (rd32(mtx, 0) == 1u) { locked = true; break; }
+            IODelay(5);
+        }
+    }
+    auto unlockMtx = [&]() {
+        if (locked) { __asm__ volatile("dsb sy" ::: "memory"); wr32(mtx, 0, 0u); }
+        unmapWin(mtx);
+    };
+    if (smemFindItem(item, outOff, outSz)) { unlockMtx(); return true; }
     uint8_t *p = gSmem.bytes() + gPartOff;
-    if (le32(p) != 0x54525024u) return false;
+    if (le32(p) != 0x54525024u) { unlockMtx(); return false; }
     uint32_t uncached = le32(p + 12);
     uint32_t cached = le32(p + 16);
     uint32_t aligned = align8(size);
-    if (uncached < 32 || uncached + 16 + aligned > cached) return false;
+    if (uncached < 32 || uncached + 16 + aligned > cached) { unlockMtx(); return false; }
 
     uint8_t *e = p + uncached;
     put16(e + 0, 0xa5a5u);
@@ -265,6 +282,7 @@ static bool smemAllocItem(uint16_t item, uint32_t size, uint32_t &outOff, uint32
     wr32(gSmem, gPartOff + 12, uncached + 16 + aligned);
     outOff = gPartOff + uncached + 16;
     outSz = size;
+    unlockMtx();
     return true;
 }
 
@@ -811,31 +829,35 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     }
     mdmStep("mdm-s4-mdt");
 
-    // Allocate 64 KiB physically contiguous <4GiB buffer for modem.mdt metadata
-    IOBufferMemoryDescriptor *metaDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut, 65536, 0x00000000FFFFF000ULL);
-    if (!metaDesc || metaDesc->prepare() != kIOReturnSuccess) {
+    // Stage modem.mdt into dedicated no-map reserved DRAM (kMetaPhys = 0x944f0000, 64 KiB)
+    // outside XNU's managed RAM so SCM MP_ASSIGN NEVER touches XNU's 1:1 physmap/Stage-2 blocks.
+    uint8_t *mdtCopy = static_cast<uint8_t *>(IOMalloc(kMetaSize));
+    if (!mdtCopy) {
         IOFree(fat, sizeof(CbModemFat::Reader));
         gSt.err = -107;
         if (st) *st = gSt;
         return gSt.err;
     }
-    uint8_t *metaVa = static_cast<uint8_t *>(metaDesc->getBytesNoCopy());
-    uint64_t metaPa = metaDesc->getPhysicalSegment(0, nullptr);
+    memset(mdtCopy, 0, kMetaSize);
     size_t mdtLen = 0;
-    if (!fat->readFile("image", "modem.mdt", metaVa, 65536, &mdtLen) || mdtLen < 52 ||
-        memcmp(metaVa, "\x7f""ELF", 4) != 0) {
+    if (!fat->readFile("image", "modem.mdt", mdtCopy, kMetaSize, &mdtLen) || mdtLen < 52 ||
+        memcmp(mdtCopy, "\x7f""ELF", 4) != 0) {
+        IOFree(mdtCopy, kMetaSize);
         IOFree(fat, sizeof(CbModemFat::Reader));
         gSt.err = -108;
         log(3, "modem: failed to read image/modem.mdt (len=%zu)", mdtLen);
         if (st) *st = gSt;
         return gSt.err;
     }
-    // Keep a private copy of modem.mdt for ELF segment parsing while metaBuf is assigned to MSS
-    uint8_t *mdtCopy = static_cast<uint8_t *>(IOMalloc(mdtLen));
-    if (!mdtCopy) { IOFree(fat, sizeof(CbModemFat::Reader)); gSt.err = -109; if (st) *st = gSt; return gSt.err; }
-    memcpy(mdtCopy, metaVa, mdtLen);
-    flushRange(metaVa, 65536);
+    // Copy modem.mdt into kMetaPhys via WC mapping and unmap BEFORE SCM MP_ASSIGN
+    if (!writePhysChunked(kMetaPhys, mdtCopy, kMetaSize)) {
+        IOFree(mdtCopy, kMetaSize);
+        IOFree(fat, sizeof(CbModemFat::Reader));
+        gSt.err = -109;
+        log(3, "modem: metadata reserved RAM write failed");
+        if (st) *st = gSt;
+        return gSt.err;
+    }
 
     // 5. Assign modem + mba to MSS, deassert GCC_MSS_RESTART, boot Q6 + MBA
     gSt.stage = 5;
@@ -847,7 +869,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         scmAssignSingle(kMbaPhys, kMbaSize, mbaOwner, kVmidMss) != 0) {
         gSt.err = -110;
         log(3, "modem: SCM MP_ASSIGN mba/modem->MSS failed");
-        IOFree(mdtCopy, mdtLen);
+        IOFree(mdtCopy, kMetaSize);
         IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
@@ -893,7 +915,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     if (!pblOk) {
         gSt.err = -111;
         log(3, "modem: PBL failed status=%u", gSt.pbl_status);
-        IOFree(mdtCopy, mdtLen);
+        IOFree(mdtCopy, kMetaSize);
         IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
@@ -912,23 +934,23 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     if (!mbaOk) {
         gSt.err = -112;
         log(3, "modem: MBA boot failed status=0x%x", gSt.mba_status);
-        IOFree(mdtCopy, mdtLen);
+        IOFree(mdtCopy, kMetaSize);
         IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
 
-    // 6. Authenticate modem.mdt metadata
+    // 6. Authenticate modem.mdt metadata (in no-map reserved DRAM kMetaPhys)
     gSt.stage = 6;
-    if (scmAssignSingle(metaPa, 65536, metaOwner, kVmidMss) != 0) {
+    if (scmAssignSingle(kMetaPhys, kMetaSize, metaOwner, kVmidMss) != 0) {
         gSt.err = -113;
-        IOFree(mdtCopy, mdtLen);
+        IOFree(mdtCopy, kMetaSize);
         IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
     }
     wr32(rmb, 0x18, 0); // CodeLength = 0
-    wr32(rmb, 0x10, uint32_t(metaPa));
+    wr32(rmb, 0x10, uint32_t(kMetaPhys));
     wr32(rmb, 0x08, 1); // Command = authenticate metadata
     bool metaOk = false;
     for (unsigned ms = 0; ms < 2000; ++ms) {
@@ -941,11 +963,8 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     if (!metaOk) {
         gSt.err = -114;
         log(3, "modem: metadata auth failed status=0x%x", gSt.mba_status);
-        if (scmAssignSingle(metaPa, 65536, metaOwner, kVmidHlos) == 0) {
-            metaDesc->complete();
-            OSSafeReleaseNULL(metaDesc);
-        }
-        IOFree(mdtCopy, mdtLen);
+        scmAssignSingle(kMetaPhys, kMetaSize, metaOwner, kVmidHlos);
+        IOFree(mdtCopy, kMetaSize);
         IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
@@ -957,7 +976,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
     if (scmAssignSingle(kModemPhys, kModemSize, modemOwner, kVmidHlos) != 0 ||
         scmAssignShared(kModemPhys, kModemSize, modemOwner) != 0) {
         gSt.err = -115;
-        IOFree(mdtCopy, mdtLen);
+        IOFree(mdtCopy, kMetaSize);
         IOFree(fat, sizeof(CbModemFat::Reader));
         if (st) *st = gSt;
         return gSt.err;
@@ -986,7 +1005,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         if (off + memsz > kModemSize) {
             gSt.err = -116;
             log(3, "modem: seg %u out of range off=0x%x memsz=0x%x", i, off, memsz);
-            IOFree(mdtCopy, mdtLen);
+            IOFree(mdtCopy, kMetaSize);
             IOFree(fat, sizeof(CbModemFat::Reader));
             if (st) *st = gSt;
             return gSt.err;
@@ -1002,7 +1021,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
             if (!ok) {
                 gSt.err = -117;
                 log(3, "modem: failed loading image/%s (got=%zu want=%u)", fname, got, filesz);
-                IOFree(mdtCopy, mdtLen);
+                IOFree(mdtCopy, kMetaSize);
                 IOFree(fat, sizeof(CbModemFat::Reader));
                 if (st) *st = gSt;
                 return gSt.err;
@@ -1010,7 +1029,7 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         }
         if (memsz > filesz && !zeroPhysChunked(kModemPhys + off + filesz, memsz - filesz)) {
             gSt.err = -117;
-            IOFree(mdtCopy, mdtLen);
+            IOFree(mdtCopy, kMetaSize);
             IOFree(fat, sizeof(CbModemFat::Reader));
             if (st) *st = gSt;
             return gSt.err;
@@ -1026,13 +1045,14 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         if (int32_t(mv) < 0) {
             gSt.err = -118;
             log(3, "modem: MBA error during seg %u status=0x%x", i, mv);
-            IOFree(mdtCopy, mdtLen);
+            IOFree(mdtCopy, kMetaSize);
+            IOFree(fat, sizeof(CbModemFat::Reader));
             if (st) *st = gSt;
             return gSt.err;
         }
         gSt.segs_loaded++;
     }
-    IOFree(mdtCopy, mdtLen);
+    IOFree(mdtCopy, kMetaSize);
     IOFree(fat, sizeof(CbModemFat::Reader));
 
     // 8. Assign modem to sole MSS and wait MBA authentication == 4
@@ -1061,17 +1081,9 @@ int cb_modem_boot_and_glink_start(const struct CbModemCallbacks *cb, struct CbMo
         if (st) *st = gSt;
         return gSt.err;
     }
-    // Reclaim MBA region and modem.mdt metadata ONLY AFTER MBA auth == 4.
-    // Never release metaDesc back to XNU's allocator unless SCM MP_ASSIGN->HLOS returns 0,
-    // otherwise XNU will later allocate an MSS-owned page and trigger a silent HYP Stage-2 hang!
+    // Reclaim no-map MBA and metadata regions back to HLOS after MBA auth == 4.
     scmAssignSingle(kMbaPhys, kMbaSize, mbaOwner, kVmidHlos);
-    int metaReclaimRc = scmAssignSingle(metaPa, 65536, metaOwner, kVmidHlos);
-    if (metaReclaimRc == 0) {
-        metaDesc->complete();
-        OSSafeReleaseNULL(metaDesc);
-    } else {
-        log(4, "modem: metaPa=0x%llx reclaim rc=%d (kept wired)", metaPa, metaReclaimRc);
-    }
+    scmAssignSingle(kMetaPhys, kMetaSize, metaOwner, kVmidHlos);
 
     // 9. Wait for Modem to publish SMEM GLINK RX FIFO (item 480) up to 8s
     gSt.stage = 9;

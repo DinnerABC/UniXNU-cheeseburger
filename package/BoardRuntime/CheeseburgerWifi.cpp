@@ -469,14 +469,17 @@ static int configureAnoc2SmmuBypass() {
     return configured;
 }
 
-// ---- 16 MiB Contiguous DMA Arena (< 4 GiB) ----
-// First 1 MiB (1 MiB aligned) reserved for WCN3990 MSA (0x100000).
-// Remaining 15 MiB managed in 4 KiB pages for CE rings, descriptors, and SKB DMA buffers.
+// ---- 16 MiB Contiguous DMA Arena (< 4 GiB) + 1 MiB no-map WCN3990 MSA ----
+// WCN3990 MSA (1 MiB) is backed by unused no-map pil_slpi_region (0x94A00000) so
+// SCM MP_ASSIGN NEVER touches XNU kernel-managed RAM.
 struct DmaArena {
-    static constexpr size_t kTotalBytes = 16u * 1024u * 1024u;
+    static constexpr uint64_t kMsaPhys  = 0x94A00000ULL;
+    static constexpr size_t kMsaBytes   = 1u * 1024u * 1024u;
+    static constexpr size_t kTotalBytes = 15u * 1024u * 1024u;
     static constexpr size_t kPageSize   = 4096u;
-    static constexpr size_t kMsaPages   = 256u; // 1 MiB
-    static constexpr size_t kTotalPages = kTotalBytes / kPageSize; // 4096
+    static constexpr size_t kTotalPages = kTotalBytes / kPageSize;
+    IOMemoryMap *msaMap = nullptr;
+    uint8_t *msaVa = nullptr;
     IOBufferMemoryDescriptor *desc = nullptr;
     IOLock *lock = nullptr;
     uint8_t *va = nullptr;
@@ -487,6 +490,15 @@ struct DmaArena {
 
     bool init() {
         lock = IOLockAlloc();
+        IODeviceMemory *mm = IODeviceMemory::withRange(kMsaPhys, kMsaBytes);
+        msaMap = mm ? mm->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        OSSafeReleaseNULL(mm);
+        if (!msaMap) return false;
+        msaVa = reinterpret_cast<uint8_t *>(msaMap->getVirtualAddress());
+        if (!msaVa) return false;
+        memset(msaVa, 0, kMsaBytes);
+        __asm__ volatile("dsb sy" ::: "memory");
+
         desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, kIOMemoryPhysicallyContiguous | kIODirectionInOut,
             kTotalBytes, 0x00000000FFF00000ULL);
@@ -502,17 +514,17 @@ struct DmaArena {
     void *alloc(size_t n, uint64_t *bus) {
         if (!va || !n) return nullptr;
         IOLockLock(lock);
-        if (n == 0x100000u && !msaUsed) {
+        if (n == kMsaBytes && !msaUsed && msaVa) {
             msaUsed = true;
-            memset(va, 0, 0x100000u);
-            dcacheCleanInv(va, 0x100000u);
-            if (bus) *bus = pa;
+            memset(msaVa, 0, kMsaBytes);
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (bus) *bus = kMsaPhys;
             IOLockUnlock(lock);
-            return va;
+            return msaVa;
         }
         size_t pages = (n + kPageSize - 1u) / kPageSize;
-        size_t run = 0, start = kMsaPages;
-        for (size_t i = kMsaPages; i < kTotalPages; ++i) {
+        size_t run = 0, start = 0;
+        for (size_t i = 0; i < kTotalPages; ++i) {
             if (!used[i]) {
                 if (run == 0) start = i;
                 if (++run == pages) {
@@ -536,12 +548,12 @@ struct DmaArena {
     void free(size_t n, void *p, uint64_t bus) {
         (void)n; (void)bus;
         if (!va || !p) return;
-        uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(va);
-        if (off >= kTotalBytes) return;
         IOLockLock(lock);
-        if (off == 0) { msaUsed = false; IOLockUnlock(lock); return; }
+        if (msaVa && p == msaVa) { msaUsed = false; IOLockUnlock(lock); return; }
+        uintptr_t off = reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(va);
+        if (off >= kTotalBytes) { IOLockUnlock(lock); return; }
         size_t idx = off / kPageSize;
-        if (idx >= kMsaPages && idx < kTotalPages && runLen[idx]) {
+        if (idx < kTotalPages && runLen[idx]) {
             uint32_t cnt = runLen[idx];
             runLen[idx] = 0;
             for (uint32_t j = 0; j < cnt && idx + j < kTotalPages; ++j) used[idx + j] = 0;
