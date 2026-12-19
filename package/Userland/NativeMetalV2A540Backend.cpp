@@ -1722,6 +1722,7 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
             halfPrec = pipe.mrtExt.mrts[i].ps_output_half != 0;
         } else if (i == 0) {
             regId = d.ps_output_regid & 0xffu;
+            halfPrec = (d.fs_flags & (1u << 2)) != 0;
         }
         w.u32(A5XX_SP_FS_OUTPUT_REG_REGID(regId) |
               cond(halfPrec, A5XX_SP_FS_OUTPUT_REG_HALF_PRECISION));
@@ -3906,6 +3907,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t diagAttrCnt = 0, diagBlend = 0, diagWmask = 0;
     uint32_t diagFirstGcCnt = 0;
     uint32_t diagFirstGcTag[4] = {0, 0, 0, 0};
+    uint32_t diagFirstFsConst0 = 0;
+    bool diagHasFirstFsConst0 = false;
     uint32_t diagFirstDrawPrim = 0, diagFirstDrawCnt = 0;
     bool diagHasFirstDraw = false;
     uint32_t emittedIbWords = 0;
@@ -4014,6 +4017,10 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     const uint32_t dw = static_cast<uint32_t>(gc.dwords.size()) & 0xffu;
                     diagFirstGcTag[diagFirstGcCnt++] =
                         (stBit << 15) | ((gc.dstOffVec4s & 0x7fu) << 8) | dw;
+                }
+                if (!diagHasFirstFsConst0 && gc.stage != 0u && !gc.dwords.empty()) {
+                    diagFirstFsConst0 = gc.dwords[0];
+                    diagHasFirstFsConst0 = true;
                 }
                 emitGraphicsConstA540(w, gc);
                 diagConstUploads++;
@@ -4265,10 +4272,13 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                                vo0, vd0, pd.desc.vs_out_count, pd.desc.vpc_stride,
                                pd.desc.num_nonpos_var, fo0 & 0xffu, ij0 & 0xffu,
                                pd.desc.vs_instrlen, pd.desc.fs_instrlen);
-            dev->sendTelemetry(4, "NMV2 P2 gc=%x,%x,%x,%x cu=%u pr=%x ic=%u",
+            const uint32_t hp0 = (pd.hasMrtExt && pd.mrtExt.mrt_count > 0)
+                                     ? (pd.mrtExt.mrts[0].ps_output_half != 0 ? 1u : 0u)
+                                     : ((pd.desc.fs_flags & (1u << 2)) != 0 ? 1u : 0u);
+            dev->sendTelemetry(4, "NMV2 P2 gc=%x,%x,%x,%x fc0=%08x hp=%u pr=%x",
                                diagFirstGcTag[0], diagFirstGcTag[1],
                                diagFirstGcTag[2], diagFirstGcTag[3],
-                               pd.desc.cull_mode, diagFirstDrawPrim, diagFirstDrawCnt);
+                               diagFirstFsConst0, hp0, diagFirstDrawPrim);
         }
     } else {
         if (!dev->submitHwNopFenceLocked(fence)) {
