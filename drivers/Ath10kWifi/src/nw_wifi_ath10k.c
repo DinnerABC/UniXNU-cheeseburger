@@ -18,6 +18,7 @@ extern void nw_qrtr_glink_stop(void);
 extern void nw_qrtr_glink_poll(void);
 extern int nw_snoc_start_probe(void);
 extern void nw_snoc_stop_remove(void);
+extern void nw_snoc_set_poll_mode(int enabled);
 
 extern unsigned int ath10k_debug_mask;
 
@@ -86,7 +87,7 @@ void nw_board_mac(u8 *a) {
     memcpy(a, made, 6);
 }
 
-void nw_wifi_irq_mode(int delivered) { lx_irq_polling(!delivered); }
+void nw_wifi_irq_mode(int delivered) { nw_snoc_set_poll_mode(!delivered); }
 void nw_wifi_poll(void) {
     nw_qrtr_glink_poll();
     nw_mainline_poll();

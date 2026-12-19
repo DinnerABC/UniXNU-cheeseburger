@@ -243,6 +243,20 @@ struct resource *nw_snoc_get_resource_byname(struct platform_device *pdev, unsig
 void __iomem *nw_snoc_devm_ioremap(struct device *dev, resource_size_t offset, resource_size_t size);
 int nw_snoc_platform_get_irq(struct platform_device *pdev, unsigned int num);
 int nw_snoc_platform_get_irq_byname(struct platform_device *pdev, const char *name);
+int nw_snoc_request_irq(unsigned int irq, irq_handler_t h, unsigned long fl, const char *n, void *id);
+void nw_snoc_free_irq(unsigned int irq, void *id);
+void nw_snoc_enable_irq(unsigned int irq);
+void nw_snoc_disable_irq(unsigned int irq);
+#undef request_irq
+#define request_irq(i, h, f, n, d) nw_snoc_request_irq((i), (h), (f), (n), (d))
+#undef free_irq
+#define free_irq(i, d) nw_snoc_free_irq((i), (d))
+#undef enable_irq
+#define enable_irq(i) nw_snoc_enable_irq((i))
+#undef disable_irq
+#define disable_irq(i) nw_snoc_disable_irq((i))
+#undef disable_irq_nosync
+#define disable_irq_nosync(i) nw_snoc_disable_irq((i))
 static inline struct resource *platform_get_resource_byname(struct platform_device *pdev, unsigned int type, const char *name) {
     return nw_snoc_get_resource_byname(pdev, type, name);
 }
