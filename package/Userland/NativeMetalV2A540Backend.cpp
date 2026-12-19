@@ -80,6 +80,7 @@ static constexpr uint64_t kSlabBytes = 8ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kIbBoBytes = 512ULL * 1024ULL;
 static constexpr uint64_t kEventBoBytes = 4096ULL;
 static constexpr uint64_t kBorderColorOffset = 256ULL;
+static constexpr uint64_t kDummyGpuOffset = 1024ULL;
 static constexpr size_t kMaxKernelBos = 56; // Reserve headroom below kernel MaxBo=64
 
 // Magic tags in out_dwords[15] for zero-touch A540 descriptor forwarding
@@ -682,6 +683,7 @@ struct NmV2Device {
     uint64_t last3dTargetFence = 0;
     uint32_t pxSampleCount = 0;
     uint32_t eventFlushSeq = 0;
+    uint32_t badVaReportCount = 0;
 
     NmV2TelemetrySnapshot telemetry{};
     uint64_t retiredCount = 0;
@@ -879,11 +881,14 @@ struct NmV2Device {
             NativeAdrenoAbiBoCpuUnmap unm{bo.handle, static_cast<uint32_t>(bo.cpuToken), 0u};
             callAbiLocked(NativeAdrenoMethodBoCpuUnmap, &unm, sizeof(unm), nullptr, nullptr);
         }
+        int freeRc = 0;
         if (conn) {
             NativeAdrenoAbiBoFree fr{bo.handle};
-            callAbiLocked(NativeAdrenoMethodBoFree, &fr, sizeof(fr), nullptr, nullptr);
+            freeRc = callAbiLocked(NativeAdrenoMethodBoFree, &fr, sizeof(fr), nullptr, nullptr);
         }
-        freeIovaLocked(freedIova, freedBytes);
+        if (freeRc == 0) {
+            freeIovaLocked(freedIova, freedBytes);
+        }
         if (liveKernelBos > 0) liveKernelBos--;
         bo = {};
     }
@@ -1111,7 +1116,35 @@ struct NmV2Device {
         writeBorder(0, 0.0f, 0.0f, 0.0f, 0.0f);
         writeBorder(1, 0.0f, 0.0f, 0.0f, 1.0f);
         writeBorder(2, 1.0f, 1.0f, 1.0f, 1.0f);
+        if (kDummyGpuOffset < kEventBoBytes) {
+            std::memset(static_cast<uint8_t *>(eventBo.cpuPtr) + kDummyGpuOffset, 0,
+                        static_cast<size_t>(kEventBoBytes - kDummyGpuOffset));
+        }
         sys_dcache_flush(eventBo.cpuPtr, static_cast<size_t>(kEventBoBytes));
+    }
+
+    uint64_t dummyGpuVaLocked() const {
+        return eventBo.iova ? (eventBo.iova + kDummyGpuOffset) : 0ULL;
+    }
+
+    bool isGpuVaLiveLocked(uint64_t va) const {
+        if (!va) return false;
+        if (eventBo.iova && va >= eventBo.iova && va < eventBo.iova + eventBo.bytes) {
+            return true;
+        }
+        for (const auto &slab : slabs) {
+            if (slab.bo.iova && va >= slab.bo.iova && va < slab.bo.iova + slab.bo.bytes) {
+                return true;
+            }
+        }
+        for (const auto &kv : resources) {
+            const auto &r = kv.second;
+            if (r.ownsKernelBo && r.gpuMapped && r.kernelBo.iova &&
+                va >= r.kernelBo.iova && va < r.kernelBo.iova + r.kernelBo.bytes) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -1991,7 +2024,12 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
                                  NmV2Device *dev,
                                  uint32_t *outTexCount, uint32_t *outSampCount,
                                  uint32_t *outVsUboCount, uint32_t *outFsUboCount,
-                                 uint32_t *outFbFetchMask = nullptr) {
+                                 uint32_t *outFbFetchMask = nullptr,
+                                 uint32_t *outBadTex = nullptr,
+                                 uint32_t *outBadUbo = nullptr,
+                                 uint32_t *outBadSsbo = nullptr,
+                                 uint64_t *outFirstBadVa = nullptr) {
+    const uint64_t dummyVa = dev->dummyGpuVaLocked();
     const uint32_t *slots = nullptr;
     uint32_t slotCount = 0;
     if (bl.poolId) {
@@ -2080,7 +2118,28 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
             for (uint32_t t = 0; t < n; ++t) {
                 const uint32_t *d = texDescs[t];
                 if (d) {
-                    for (int k = 0; k < 12; ++k) w.u32(d[k]);
+                    const uint64_t tva = static_cast<uint64_t>(d[12]) | (static_cast<uint64_t>(d[13]) << 32);
+                    if (dev->isGpuVaLiveLocked(tva)) {
+                        for (int k = 0; k < 12; ++k) w.u32(d[k]);
+                    } else {
+                        if (outBadTex) (*outBadTex)++;
+                        if (outFirstBadVa && *outFirstBadVa == 0ULL) *outFirstBadVa = tva;
+                        w.u32(A5XX_TEX_CONST_0_TILE_MODE(TILE5_LINEAR) |
+                              A5XX_TEX_CONST_0_FMT(TFMT5_8_8_8_8_UNORM) |
+                              A5XX_TEX_CONST_0_SWIZ_X(A5XX_TEX_X) |
+                              A5XX_TEX_CONST_0_SWIZ_Y(A5XX_TEX_Y) |
+                              A5XX_TEX_CONST_0_SWIZ_Z(A5XX_TEX_Z) |
+                              A5XX_TEX_CONST_0_SWIZ_W(A5XX_TEX_W));
+                        w.u32(A5XX_TEX_CONST_1_WIDTH(1) | A5XX_TEX_CONST_1_HEIGHT(1));
+                        w.u32(A5XX_TEX_CONST_2_PITCHALIGN(0) |
+                              A5XX_TEX_CONST_2_PITCH(64) |
+                              A5XX_TEX_CONST_2_TYPE(A5XX_TEX_2D));
+                        w.u32(A5XX_TEX_CONST_3_ARRAY_PITCH(4096));
+                        w.u32(A5XX_TEX_CONST_4_BASE_LO(static_cast<uint32_t>(dummyVa & 0xffffffffULL)));
+                        w.u32(A5XX_TEX_CONST_5_BASE_HI(static_cast<uint32_t>(dummyVa >> 32)) |
+                              A5XX_TEX_CONST_5_DEPTH(1));
+                        for (int k = 6; k < 12; ++k) w.u32(0);
+                    }
                 } else {
                     for (int k = 0; k < 12; ++k) w.u32(0);
                 }
@@ -2141,7 +2200,13 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
         w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
         w.u32(0);
         for (uint32_t b = 0; b < anum; ++b) {
-            w.u64(b < num ? merged[b] : 0ULL);
+            uint64_t va = (b < num) ? merged[b] : 0ULL;
+            if (va != 0ULL && !dev->isGpuVaLiveLocked(va)) {
+                if (outBadUbo) (*outBadUbo)++;
+                if (outFirstBadVa && *outFirstBadVa == 0ULL) *outFirstBadVa = va;
+                va = dummyVa;
+            }
+            w.u64(va);
         }
     };
     if (emitVs) emitStageUbos(SB4_VS_SHADER, vsUboPtrsOff, vsExtraUbos, vsExtraValid, outVsUboCount);
@@ -2158,7 +2223,11 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
         w.u32(0);
         for (uint32_t b = 0; b < count; ++b) {
             const uint32_t *d = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
-            uint32_t sz = (d[15] == kA540DescMagicSsbo) ? d[2] : 0u;
+            uint32_t sz = 0u;
+            if (d[15] == kA540DescMagicSsbo) {
+                const uint64_t sva = static_cast<uint64_t>(d[0]) | (static_cast<uint64_t>(d[1]) << 32);
+                sz = (sva != 0ULL && !dev->isGpuVaLiveLocked(sva)) ? 64u : d[2];
+            }
             w.u32(sz & 0xffffu);
             w.u32(sz >> 16);
         }
@@ -2173,7 +2242,14 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
         for (uint32_t b = 0; b < count; ++b) {
             const uint32_t *d = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
             if (d[15] == kA540DescMagicSsbo) {
-                w.u32(d[0]); w.u32(d[1]);
+                uint64_t sva = static_cast<uint64_t>(d[0]) | (static_cast<uint64_t>(d[1]) << 32);
+                if (sva != 0ULL && !dev->isGpuVaLiveLocked(sva)) {
+                    if (outBadSsbo) (*outBadSsbo)++;
+                    if (outFirstBadVa && *outFirstBadVa == 0ULL) *outFirstBadVa = sva;
+                    sva = dummyVa;
+                }
+                w.u32(static_cast<uint32_t>(sva & 0xffffffffULL));
+                w.u32(static_cast<uint32_t>(sva >> 32));
             } else {
                 w.u32(0); w.u32(0);
             }
@@ -2645,7 +2721,7 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
             rec.info.coherency_mode = NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT;
         } else {
             rec.gpuMapped = false;
-            rec.info.gpu_va = host_import_addr;
+            rec.info.gpu_va = 0ULL;
             rec.info.cpu_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(host_import_addr));
             rec.info.coherency_mode = NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT;
         }
@@ -2682,7 +2758,7 @@ int32_t nm_v2_resource_alloc_ex(NmV2Device *dev, uint16_t kind, uint64_t size_by
                 std::memset(mem, 0, sz);
                 rec.isMallocFallback = true;
                 rec.gpuMapped = false;
-                rec.info.gpu_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem));
+                rec.info.gpu_va = 0ULL;
                 rec.info.cpu_ptr = mem;
                 rec.info.coherency_mode = NM_COHERENCY_OWNED_COHERENT;
             }
@@ -2762,7 +2838,7 @@ int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev,
     rec.info.token_generation = 1u;
     rec.info.token_kind = view_kind;
     rec.info.token_flags = 0u;
-    rec.info.gpu_va = parent.info.gpu_va + byte_offset;
+    rec.info.gpu_va = (parent.gpuMapped && parent.info.gpu_va) ? (parent.info.gpu_va + byte_offset) : 0ULL;
     rec.info.size_bytes = vsize;
     rec.info.cpu_ptr = parent.info.cpu_ptr
                            ? static_cast<uint8_t *>(parent.info.cpu_ptr) + byte_offset
@@ -2836,6 +2912,12 @@ int32_t nm_v2_resource_destroy_ex(NmV2Device *dev, uint64_t token_id, uint32_t t
     dev->resources.erase(it);
 
     if (!r.isViewOrHeapChild) {
+        for (auto &kv : dev->resources) {
+            if (kv.second.isViewOrHeapChild && kv.second.parentId == token_id) {
+                kv.second.gpuMapped = false;
+                kv.second.info.gpu_va = 0ULL;
+            }
+        }
         if (dev->telemetry.allocated_bytes >= r.allocBytes)
             dev->telemetry.allocated_bytes -= r.allocBytes;
         if (dev->telemetry.resident_bytes >= r.allocBytes)
@@ -3933,6 +4015,10 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t diagConstUploads = 0;
     uint32_t diagFbFetchMask = 0;
     uint32_t diagBarrierCount = 0;
+    uint32_t diagBadTex = 0;
+    uint32_t diagBadUbo = 0;
+    uint32_t diagBadSsbo = 0;
+    uint64_t diagFirstBadVa = 0ULL;
     uint32_t diagVsCl = 0, diagFsCl = 0;
     uint32_t diagVsUboOff = 0xffffu, diagFsUboOff = 0xffffu;
     uint32_t diagAttrCnt = 0, diagBlend = 0, diagWmask = 0;
@@ -4059,7 +4145,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
             if (needVs) {
                 emitBindlessPoolA540(w, curBindless[0], true, false, vsUboPtrsOff, fsUboPtrsOff,
                                      extraUboVas[0], extraUboValid[0], nullptr, nullptr, dev,
-                                     nullptr, nullptr, &diagVsUboCount, nullptr);
+                                     nullptr, nullptr, &diagVsUboCount, nullptr, nullptr,
+                                     &diagBadTex, &diagBadUbo, &diagBadSsbo, &diagFirstBadVa);
                 bindlessDirty[0] = false;
                 extraUboDirty[0] = false;
             }
@@ -4068,7 +4155,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 emitBindlessPoolA540(w, fsBl, false, true, vsUboPtrsOff, fsUboPtrsOff,
                                      nullptr, nullptr, extraUboVas[1], extraUboValid[1], dev,
                                      &diagTexCount, &diagSampCount, nullptr, &diagFsUboCount,
-                                     &diagFbFetchMask);
+                                     &diagFbFetchMask,
+                                     &diagBadTex, &diagBadUbo, &diagBadSsbo, &diagFirstBadVa);
                 bindlessDirty[1] = false;
                 extraUboDirty[1] = false;
             }
@@ -4498,6 +4586,13 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 words[0] = 0x11223344u;
                 words[nWords / 2] = 0x11223344u;
             }
+        }
+        if ((diagBadTex + diagBadUbo + diagBadSsbo) > 0u && dev->badVaReportCount < 4u) {
+            dev->badVaReportCount++;
+            dev->sendTelemetry(1, "NMV2 BADVA s=%llu t=%u u=%u b=%u va=%llx",
+                               static_cast<unsigned long long>(dev->draw3dSubmitCount + 1ULL),
+                               diagBadTex, diagBadUbo, diagBadSsbo,
+                               static_cast<unsigned long long>(diagFirstBadVa));
         }
         dev->flushAllGpuMappedResourcesLocked();
         if (!dev->submitIbWordsLocked(emittedIbWords, fence)) {
