@@ -15,6 +15,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <kern/cpu_data.h>
 #include <vm/memory_types.h>
@@ -92,10 +93,11 @@ void pmap_set_cache_attributes(ppnum_t,unsigned int);
 }
 
 namespace {
-enum : uint32_t {OpenType=0x4147, BoTokenBase=0x100, MaxBo=64, AbiInputBits=36, AbiOutputBits=36};
+enum : uint32_t {OpenType=0x4147, TelemetryOpenType=0x4148, BoTokenBase=0x100, MaxBo=64, AbiInputBits=36, AbiOutputBits=36};
 IOService *gService=nullptr;
 IOLock *gGateLock=nullptr;
 CheeseburgerGpu::ClientGate gGate;
+unsigned gBackboardAbiOpens=0;
 // A BO whose SMMU leaf could not be torn down is retained with its pages. Its
 // IOVA must never be handed to a later connection: the CP may still hold that
 // translation. The gate alone is not enough, because it is released when the
@@ -301,6 +303,7 @@ class AGXDeviceUserClient : public IOUserClient {
     bool live_=false;
     bool ownsClient_=false;
     bool abi_=false;
+    bool telemetry_=false;
     uint64_t generation_=0;
     uint64_t allocBytes_=0;
     task_t task_=TASK_NULL;
@@ -324,6 +327,7 @@ class AGXDeviceUserClient : public IOUserClient {
 public:
     void setGeneration(uint64_t generation) { generation_=generation; ownsClient_=true; }
     void setAbi(bool abi) { abi_=abi; }
+    void setTelemetry(bool telemetry) { telemetry_=telemetry; }
     bool initWithTask(task_t,void *,UInt32,OSDictionary *) override;
     bool start(IOService *) override;
     void stop(IOService *) override;
@@ -399,6 +403,7 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
     // because the ring/SMMU/BOs belong to the one 0x4147 client. Such a client
     // is created but every ABI method and memory view is refused.
     bool abi=(type==OpenType);
+    bool telemetry=(type==TelemetryOpenType);
     uint64_t generation=0;
     if(abi) {
         // One ABI client at a time: the ring, the SMMU mappings and the CPU
@@ -406,10 +411,25 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
         // race a submit with a teardown. Fail closed instead. The generation
         // makes a late close of an older client harmless to a newer one.
         if(!gGateLock){native_adreno_service_stats[19]=native_adreno_service_stats[19]+1;return kIOReturnNotReady;}
+        unsigned bbLimit=2;
+        PE_parse_boot_argn("cheeseburger-gpu-bb-limit",&bbLimit,sizeof bbLimit);
+        bool isBackboard=!strcmp(native_adreno_client_name,"backboardd");
         IOLockLock(gGateLock);
+        bool bbTripped=isBackboard&&bbLimit&&gBackboardAbiOpens>=bbLimit;
         bool retained=gRetainedCount!=0||gQuarantineCount!=0;
-        bool acquired=retained?false:gGate.acquire(generation);
+        bool acquired=(bbTripped||retained)?false:gGate.acquire(generation);
+        if(acquired&&isBackboard)gBackboardAbiOpens++;
+        unsigned bbCount=gBackboardAbiOpens;
         IOLockUnlock(gGateLock);
+        if(bbTripped){
+            // Preserve CPU compositor fallback: if backboardd already crashed
+            // and respawned past the limit, refuse Metal so desktop still boots.
+            static unsigned logged=0;
+            if(logged++<4)IOLog("CB GPU open: bb-fallback opens=%u limit=%u\n",bbCount,bbLimit);
+            native_adreno_open_stage=9;
+            native_adreno_service_stats[19]=native_adreno_service_stats[19]+1;
+            return kIOReturnBusy;
+        }
         if(retained){
             // An earlier teardown kept a leaf entry alive; a new client could
             // map the same IOVA and replace a translation still in use.
@@ -434,6 +454,7 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
     }
     if(abi) client->setGeneration(generation);
     client->setAbi(abi);
+    client->setTelemetry(telemetry);
     if(!client->initWithTask(owningTask,securityID,type,properties)) {
         open_trail("refuse",4,type,abi);
         native_adreno_open_stage=4;
@@ -476,10 +497,11 @@ bool AGXDeviceUserClient::initWithTask(task_t ownerTask,void *security,UInt32 ty
 bool AGXDeviceUserClient::start(IOService *provider) {
     if(!IOUserClient::start(provider))return false;
     if(!abi_) {
-        // The discovery's own IOGPU device client: connected, no ring state.
+        if(telemetry_){lock_=IOLockAlloc();if(!lock_)return false;}
+        // Observer or telemetry-only client: connected, no ring/BO state.
         live_=true;
         native_adreno_service_stats[0]=native_adreno_service_stats[0]+1;
-        IOLog("CB GPU service: observer client open task=%p\n",(void *)task_);
+        IOLog("CB GPU service: %s client open task=%p\n",telemetry_?"telemetry":"observer",(void *)task_);
         return true;
     }
     lock_=IOLockAlloc();
@@ -1183,6 +1205,8 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
             char *dest=m.text[1]=='P'?native_adreno_surface_pixels:m.text[1]=='I'?native_adreno_surface_info:native_adreno_surface_error;
             if(m.text[1]!='E'||!dest[0]){memset(dest,0,64);memcpy(dest,m.text,n);}
         }
+        static unsigned metaLogged=0;
+        if(metaLogged++<24)IOLog("CB GPU meta[%llu]: %s\n",(unsigned long long)m.handle,native_adreno_service_text);
         native_adreno_service_stats[14]=n;
         status=kIOReturnSuccess;
         break;}
@@ -1226,9 +1250,11 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
 }
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *,OSObject *target,void *reference) {
-    // Only the 0x4147 client owns the ring, the BOs and the mappings; the
-    // discovery's other-type device client stays connected but sees no ABI.
-    if(!abi_)return kIOReturnUnsupported;
+    // Telemetry clients (0x4148) may only report metadata; observer clients
+    // see no ABI; only the 0x4147 client owns the ring, BOs and mappings.
+    if(telemetry_){
+        if(selector!=NativeAdrenoMethodSetMetadata)return kIOReturnUnsupported;
+    }else if(!abi_)return kIOReturnUnsupported;
     // Turnip's Darwin backend reaches the ABI through one admitted selector:
     // a struct call whose first two words are {'NTNL', method}. The probe
     // (method 0xffffffff) answers success for every selector the sandbox lets
