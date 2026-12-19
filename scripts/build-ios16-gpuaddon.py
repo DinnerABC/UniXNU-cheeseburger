@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """Build the iOS 16.7.16 (20H392) userland GPU addon (NGPUADD2) and 3-module
-trustcache for OnePlus 5 (cheeseburger).
+trustcache for OnePlus 5 (cheeseburger), based on upstream NativeMetal V2.
 
 Components packaged into out/ios16-gpuaddon/kernel.macho.gpuaddon:
   1. bin/adrenoprobed (arm64-apple-ios16.0)
   2. addons/NativeAdrenoMetal.bundle/
-       - Info.plist (MinimumOSVersion=16.0, NSPrincipalClass=NativeAdrenoMetalDevice16)
-       - NativeAdrenoMetal16 (iOS 16.7.16-qualified adapter + entry bundle)
-       - NativeAdrenoMetalBackend (prebuilt CBMetal* desktop backend)
-       - QcomGPUCompiler.dylib (relocated to @loader_path/libLLVM16Compat.dylib)
-       - libLLVM16Compat.dylib (re-exports /usr/lib/libLLVM.dylib + 15 LLVM shims)
+       - Info.plist (MinimumOSVersion=16.0, NSPrincipalClass=NativeAdrenoMetalDevice)
+       - NativeAdrenoMetal16 (upstream NativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+         + C++20 NativeMetalV2A540Backend.cpp over CheeseburgerGpuService NativeAdrenoABI v1)
   3. daemons/org.cheeseburger.adrenoprobed.plist
 
-All 5 Mach-O binaries are ad-hoc signed with 4 KiB pages and their sorted
+All Mach-O binaries are ad-hoc signed with 4 KiB pages and their sorted
 CDHashes are appended as engineering module #2 after the two unchanged 20H392
 Apple static trustcache modules.
 """
@@ -34,51 +32,11 @@ from pathlib import Path
 ENV = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer")
 ROOT = Path("/Volumes/Data/cheeseburger-unixnu")
 DEVICE = ROOT / "UniXNU-cheeseburger"
+NATIVEMETAL = ROOT / "NativeMetal"
 OUT = ROOT / "out/ios16-gpuaddon"
-PREBUILT = OUT / ".prebuilt"
 ORIGINAL_TC = ROOT / "UniXNU/out/ipsw/20H392/20H392-static-system-trustcache.bundle"
 ORIGINAL_TC_SHA = "eb1475f643f45a974ebd40596f6e2b1cdf40205d2ca3c6094d774886099399c3"
 DAEMON_ID = "org.cheeseburger.adrenoprobed"
-
-REQUIRED_LLVM_SHIMS = [
-    "_LLVMBuildCall2",
-    "_LLVMBuildGEP2",
-    "_LLVMBuildLoad2",
-    "_LLVMCreatePassBuilderOptions",
-    "_LLVMDisposeErrorMessage",
-    "_LLVMDisposePassBuilderOptions",
-    "_LLVMGetAtomicRMWBinOp",
-    "_LLVMGetCalledFunctionType",
-    "_LLVMGetErrorMessage",
-    "_LLVMGetGEPSourceElementType",
-    "_LLVMGetMaskValue",
-    "_LLVMGetPoison",
-    "_LLVMGlobalGetValueType",
-    "_LLVMIsPoison",
-    "_LLVMRunPasses",
-]
-
-LIBLLVM_TBD = """--- !tapi-tbd
-tbd-version:     4
-targets:         [ arm64-ios ]
-install-name:    '/usr/lib/libLLVM.dylib'
-current-version: 1.0.0
-compatibility-version: 1.0.0
-exports:
-  - targets: [ arm64-ios ]
-    symbols:
-      - _LLVMBuildCall
-      - _LLVMBuildGEP
-      - _LLVMBuildLoad
-      - _LLVMTypeOf
-      - _LLVMGetElementType
-      - _LLVMGetOperand
-      - _LLVMGetCalledValue
-      - _LLVMGetUndef
-      - _LLVMPrintValueToString
-      - _LLVMDisposeMessage
-...
-"""
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -146,29 +104,8 @@ def valid_like_loader(data: bytes) -> bool:
     return True
 
 
-def ensure_prebuilt() -> tuple[Path, Path]:
-    PREBUILT.mkdir(parents=True, exist_ok=True)
-    saved_backend = PREBUILT / "NativeAdrenoMetalBackend"
-    saved_compiler = PREBUILT / "QcomGPUCompiler.dylib"
-    existing_bundle = OUT / "NativeAdrenoMetal.bundle"
-    if not saved_backend.is_file():
-        src = existing_bundle / "NativeAdrenoMetalBackend"
-        if not src.is_file():
-            src = existing_bundle / "NativeAdrenoMetal"
-        if not src.is_file():
-            sys.exit("missing prebuilt NativeAdrenoMetal backend")
-        shutil.copy2(src, saved_backend)
-    if not saved_compiler.is_file():
-        src = existing_bundle / "QcomGPUCompiler.dylib"
-        if not src.is_file():
-            sys.exit("missing prebuilt QcomGPUCompiler.dylib")
-        shutil.copy2(src, saved_compiler)
-    return saved_backend, saved_compiler
-
-
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    saved_backend, saved_compiler = ensure_prebuilt()
     sdk = sdk_path()
 
     # 1. Build adrenoprobed for arm64-apple-ios16.0
@@ -207,126 +144,130 @@ def main() -> int:
     )
     daemon_cdhash = sign_and_cdhash(daemon, identifier=DAEMON_ID, entitlements=entitlements)
 
-    # 2. Rebuild NativeAdrenoMetal.bundle cleanly
+    # 2. Rebuild NativeAdrenoMetal.bundle cleanly from upstream NativeMetal V2 + A540 backend
     bundle = OUT / "NativeAdrenoMetal.bundle"
     shutil.rmtree(bundle, ignore_errors=True)
     bundle.mkdir(parents=True)
 
-    # 2a. Build libLLVM16Compat.dylib re-exporting /usr/lib/libLLVM.dylib
-    llvm_compat = bundle / "libLLVM16Compat.dylib"
-    with tempfile.TemporaryDirectory(prefix="llvm16-tbd-") as tmp:
-        tbd = Path(tmp) / "libLLVM.tbd"
-        tbd.write_text(LIBLLVM_TBD)
+    plugin_exe = bundle / "NativeAdrenoMetal16"
+    nmv2_mm = NATIVEMETAL / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    backend_cpp = DEVICE / "package/Userland/NativeMetalV2A540Backend.cpp"
+    if not nmv2_mm.is_file():
+        sys.exit(f"missing upstream NativeAdrenoMetalV2.mm at {nmv2_mm}")
+    if not backend_cpp.is_file():
+        sys.exit(f"missing NativeMetalV2A540Backend.cpp at {backend_cpp}")
+
+    with tempfile.TemporaryDirectory(prefix="nmv2-a540-build-") as tmp:
+        nmv2_obj = Path(tmp) / "NativeAdrenoMetalV2.o"
+        backend_obj = Path(tmp) / "NativeMetalV2A540Backend.o"
+
         subprocess.run(
             [
                 "xcrun",
-                "clang",
+                "clang++",
                 "-target",
                 "arm64-apple-ios16.0",
                 "-isysroot",
                 sdk,
+                "-std=c++17",
                 "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-dynamiclib",
-                "-Wl,-install_name,@loader_path/libLLVM16Compat.dylib",
-                f"-Wl,-reexport_library,{tbd}",
-                str(DEVICE / "package/Userland/libLLVM16Compat.c"),
+                "-fobjc-arc",
+                "-DNM_V2_A540=1",
+                "-DNM_V2_NO_AIR_COMPILER=1",
+                "-I",
+                str(NATIVEMETAL / "objc/NativeAdrenoMetalV2"),
+                "-I",
+                str(NATIVEMETAL / "schema/include"),
+                "-I",
+                str(NATIVEMETAL / "cpp/pm4-a740/include"),
+                "-I",
+                str(NATIVEMETAL / "cpp/air-to-nir/include"),
+                "-c",
+                str(nmv2_mm),
                 "-o",
-                str(llvm_compat),
+                str(nmv2_obj),
             ],
             check=True,
             env=ENV,
         )
-    otool_l = subprocess.check_output(["otool", "-l", str(llvm_compat)], text=True)
-    if "LC_REEXPORT_DYLIB" not in otool_l or "/usr/lib/libLLVM.dylib" not in otool_l:
-        sys.exit("libLLVM16Compat.dylib missing LC_REEXPORT_DYLIB /usr/lib/libLLVM.dylib")
-    exports = set(
-        line.split()[-1]
-        for line in subprocess.check_output(["nm", "-gU", str(llvm_compat)], text=True).splitlines()
-        if line.strip()
-    )
-    missing_shims = [s for s in REQUIRED_LLVM_SHIMS if s not in exports]
-    if missing_shims:
-        sys.exit(f"libLLVM16Compat.dylib missing shims: {missing_shims}")
-    llvm_compat_cdhash = sign_and_cdhash(llvm_compat, identifier="org.cheeseburger.libLLVM16Compat")
 
-    # 2b. Copy & relocate QcomGPUCompiler.dylib -> @loader_path/libLLVM16Compat.dylib
-    compiler = bundle / "QcomGPUCompiler.dylib"
-    shutil.copy2(saved_compiler, compiler)
-    subprocess.run(
-        [
-            "install_name_tool",
-            "-change",
-            "/usr/lib/libLLVM.dylib",
-            "@loader_path/libLLVM16Compat.dylib",
-            str(compiler),
-        ],
-        check=True,
-        env=ENV,
-    )
-    compiler_deps = subprocess.check_output(["otool", "-L", str(compiler)], text=True)
-    if "/usr/lib/libLLVM.dylib" in compiler_deps or "@loader_path/libLLVM16Compat.dylib" not in compiler_deps:
-        sys.exit(f"QcomGPUCompiler.dylib relocation failed:\n{compiler_deps}")
-    compiler_cdhash = sign_and_cdhash(compiler, identifier="org.cheeseburger.QcomGPUCompiler")
+        subprocess.run(
+            [
+                "xcrun",
+                "clang++",
+                "-target",
+                "arm64-apple-ios16.0",
+                "-isysroot",
+                sdk,
+                "-std=c++20",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-I",
+                str(NATIVEMETAL / "objc/NativeAdrenoMetalV2"),
+                "-I",
+                str(NATIVEMETAL / "schema/include"),
+                "-I",
+                str(NATIVEMETAL / "cpp/pm4-a740/include"),
+                "-I",
+                str(DEVICE / "package/BoardRuntime"),
+                "-c",
+                str(backend_cpp),
+                "-o",
+                str(backend_obj),
+            ],
+            check=True,
+            env=ENV,
+        )
 
-    # 2c. Copy & sign NativeAdrenoMetalBackend
-    backend = bundle / "NativeAdrenoMetalBackend"
-    shutil.copy2(saved_backend, backend)
-    backend_cdhash = sign_and_cdhash(backend, identifier="org.cheeseburger.NativeAdrenoMetalBackend")
+        subprocess.run(
+            [
+                "xcrun",
+                "clang++",
+                "-target",
+                "arm64-apple-ios16.0",
+                "-isysroot",
+                sdk,
+                "-bundle",
+                str(nmv2_obj),
+                str(backend_obj),
+                "-framework",
+                "Foundation",
+                "-framework",
+                "Metal",
+                "-framework",
+                "IOSurface",
+                "-framework",
+                "IOKit",
+                "-framework",
+                "CoreFoundation",
+                "-o",
+                str(plugin_exe),
+            ],
+            check=True,
+            env=ENV,
+        )
 
-    # 2d. Build NativeAdrenoMetal16 entry + iOS 16.7.16-qualified adapter bundle
-    plugin_exe = bundle / "NativeAdrenoMetal16"
-    subprocess.run(
-        [
-            "xcrun",
-            "clang++",
-            "-target",
-            "arm64-apple-ios16.0",
-            "-isysroot",
-            sdk,
-            "-std=c++17",
-            "-fobjc-arc",
-            "-O2",
-            "-fno-exceptions",
-            "-fno-rtti",
-            "-DNATIVE540_TARGET_METAL=1",
-            "-DNATIVE540_IOS16_ADAPTER=1",
-            "-I",
-            str(DEVICE / "package/BoardRuntime"),
-            "-I",
-            str(DEVICE / "package/Userland"),
-            "-bundle",
-            str(DEVICE / "package/Userland/NativeAdrenoMetal16Entry.mm"),
-            str(DEVICE / "package/Userland/NativeMetal540DeviceAdapter.mm"),
-            str(DEVICE / "package/Userland/NativeMetal540Capabilities.mm"),
-            str(DEVICE / "package/Userland/NativeMetal540ProtocolAudit.mm"),
-            str(DEVICE / "package/Userland/NativeMetal540UnknownSelector.cpp"),
-            "-framework",
-            "Foundation",
-            "-framework",
-            "IOKit",
-            "-framework",
-            "Metal",
-            "-framework",
-            "IOSurface",
-            "-o",
-            str(plugin_exe),
-        ],
-        check=True,
-        env=ENV,
-    )
     subprocess.run(["strip", "-x", str(plugin_exe)], check=True, env=ENV)
+
+    # Verify principal class symbol and clean system-only dylib linkage
+    exports = subprocess.check_output(["nm", "-gU", str(plugin_exe)], text=True)
+    if "_OBJC_CLASS_$_NativeAdrenoMetalDevice" not in exports:
+        sys.exit("NativeAdrenoMetal16 missing _OBJC_CLASS_$_NativeAdrenoMetalDevice")
+    otool_deps = subprocess.check_output(["otool", "-L", str(plugin_exe)], text=True)
+    for forbidden in ("IOGPU", "QcomGPUCompiler", "libLLVM", "NativeAdrenoMetalBackend"):
+        if forbidden in otool_deps:
+            sys.exit(f"NativeAdrenoMetal16 unexpectedly links {forbidden}:\n{otool_deps}")
+
     (bundle / "Info.plist").write_bytes(
         plistlib.dumps(
             {
                 "CFBundleIdentifier": "org.cheeseburger.NativeAdrenoMetal",
                 "CFBundleExecutable": "NativeAdrenoMetal16",
                 "CFBundlePackageType": "BNDL",
-                "CFBundleVersion": "1",
+                "CFBundleVersion": "2",
                 "MinimumOSVersion": "16.0",
-                "NSPrincipalClass": "NativeAdrenoMetalDevice16",
+                "NSPrincipalClass": "NativeAdrenoMetalDevice",
             },
             fmt=plistlib.FMT_XML,
         )
@@ -353,12 +294,7 @@ def main() -> int:
     )
 
     # 4. Pack NGPUADD2 gpuaddon
-    exec_names = {
-        "NativeAdrenoMetal16",
-        "NativeAdrenoMetalBackend",
-        "QcomGPUCompiler.dylib",
-        "libLLVM16Compat.dylib",
-    }
+    exec_names = {"NativeAdrenoMetal16"}
     files: list[tuple[str, int, bytes]] = [("bin/adrenoprobed", 0o755, daemon.read_bytes())]
     for path in sorted(bundle.rglob("*")):
         if path.is_file() and not path.is_symlink():
@@ -380,7 +316,7 @@ def main() -> int:
     addon = struct.pack("<8sIIQ", b"NGPUADD2", len(files), 0, 24 + len(body)) + body
     (OUT / "kernel.macho.gpuaddon").write_bytes(addon)
 
-    # 5. Build 3-module 20H392 trustcache (2 unchanged Apple modules + 5 owner CDHashes)
+    # 5. Build 3-module 20H392 trustcache (2 unchanged Apple modules + 2 owner CDHashes)
     original = ORIGINAL_TC.read_bytes()
     if sha256_bytes(original) != ORIGINAL_TC_SHA:
         sys.exit("20H392 original trustcache SHA-256 mismatch")
@@ -389,9 +325,7 @@ def main() -> int:
     if count != 2:
         sys.exit("expected exactly 2 Apple modules in 20H392 trustcache")
     originals = [original[offsets[0] : offsets[1]], original[offsets[1] :]]
-    own_cdhashes = sorted(
-        {daemon_cdhash, plugin_cdhash, backend_cdhash, compiler_cdhash, llvm_compat_cdhash}
-    )
+    own_cdhashes = sorted({daemon_cdhash, plugin_cdhash})
     hashes = [bytes.fromhex(h) for h in own_cdhashes]
     own = struct.pack(
         "<I16sI",
@@ -411,16 +345,11 @@ def main() -> int:
 
     report = {
         "result": "IOS16_GPUADDON_BUILD_PASS",
+        "architecture": "upstream-NativeAdrenoMetalV2+A540-backend",
         "daemon_sha256": sha256_bytes(daemon.read_bytes()),
         "daemon_cdhash": daemon_cdhash,
         "plugin_sha256": sha256_bytes(plugin_exe.read_bytes()),
         "plugin_cdhash": plugin_cdhash,
-        "backend_sha256": sha256_bytes(backend.read_bytes()),
-        "backend_cdhash": backend_cdhash,
-        "compiler_sha256": sha256_bytes(compiler.read_bytes()),
-        "compiler_cdhash": compiler_cdhash,
-        "llvm_compat_sha256": sha256_bytes(llvm_compat.read_bytes()),
-        "llvm_compat_cdhash": llvm_compat_cdhash,
         "addon_bytes": len(addon),
         "addon_sha256": sha256_bytes(addon),
         "addon_files": [f[0] for f in files],
