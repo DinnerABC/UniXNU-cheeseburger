@@ -76,7 +76,7 @@ namespace {
 static constexpr uint32_t kA540ChipId = 0x05040001u;
 static constexpr uint32_t kA540GmemBytes = 1024u * 1024u; // 1 MiB GMEM on Adreno 540
 static constexpr uint32_t kA540SpCores = 4u;
-static constexpr uint64_t kSlabBytes = 16ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t kSlabBytes = 8ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t kIbBoBytes = 512ULL * 1024ULL;
 static constexpr uint64_t kEventBoBytes = 4096ULL;
 static constexpr uint64_t kBorderColorOffset = 256ULL;
@@ -655,6 +655,12 @@ struct NmV2Device {
     size_t liveKernelBos = 0;
     bool hwLost = false;
 
+    struct IovaFreeBlock {
+        uint64_t addr = 0;
+        uint64_t size = 0;
+    };
+    std::vector<IovaFreeBlock> iovaFreeList;
+
     KernelBo ibBo{};
     KernelBo eventBo{};
     std::vector<GpuSlab> slabs;
@@ -706,12 +712,47 @@ struct NmV2Device {
 
     uint64_t allocIovaLocked(uint64_t bytes) {
         const uint64_t aligned = alignUp(bytes, 4096ULL);
-        if (vaCursor == 0 || aligned == 0 || aligned > vaEnd - vaCursor) {
+        if (aligned == 0) return 0;
+        // Lowest-address first-fit keeps live mappings compact inside CheeseburgerGpuSmmu's 32-table budget.
+        for (size_t i = 0; i < iovaFreeList.size(); ++i) {
+            if (iovaFreeList[i].size >= aligned) {
+                const uint64_t out = iovaFreeList[i].addr;
+                if (iovaFreeList[i].size == aligned) {
+                    iovaFreeList.erase(iovaFreeList.begin() + static_cast<ptrdiff_t>(i));
+                } else {
+                    iovaFreeList[i].addr += aligned;
+                    iovaFreeList[i].size -= aligned;
+                }
+                return out;
+            }
+        }
+        if (vaCursor == 0 || aligned > vaEnd - vaCursor) {
             return 0;
         }
         const uint64_t out = vaCursor;
         vaCursor += aligned;
         return out;
+    }
+
+    void freeIovaLocked(uint64_t addr, uint64_t bytes) {
+        const uint64_t aligned = alignUp(bytes, 4096ULL);
+        if (!addr || !aligned) return;
+        size_t pos = 0;
+        while (pos < iovaFreeList.size() && iovaFreeList[pos].addr < addr) {
+            ++pos;
+        }
+        iovaFreeList.insert(iovaFreeList.begin() + static_cast<ptrdiff_t>(pos),
+                            IovaFreeBlock{addr, aligned});
+        if (pos + 1 < iovaFreeList.size() &&
+            iovaFreeList[pos].addr + iovaFreeList[pos].size == iovaFreeList[pos + 1].addr) {
+            iovaFreeList[pos].size += iovaFreeList[pos + 1].size;
+            iovaFreeList.erase(iovaFreeList.begin() + static_cast<ptrdiff_t>(pos + 1));
+        }
+        if (pos > 0 &&
+            iovaFreeList[pos - 1].addr + iovaFreeList[pos - 1].size == iovaFreeList[pos].addr) {
+            iovaFreeList[pos - 1].size += iovaFreeList[pos].size;
+            iovaFreeList.erase(iovaFreeList.begin() + static_cast<ptrdiff_t>(pos));
+        }
     }
 
     bool allocKernelBoLocked(uint64_t bytes, bool mapCpu, KernelBo &out) {
@@ -727,6 +768,7 @@ struct NmV2Device {
         size_t repLen = sizeof(rep);
         if (callAbiLocked(NativeAdrenoMethodBoAlloc, &req, sizeof(req), &rep, &repLen) != 0 ||
             repLen != sizeof(rep) || rep.handle == 0) {
+            freeIovaLocked(iova, aligned);
             return false;
         }
 
@@ -736,6 +778,7 @@ struct NmV2Device {
         if (callAbiLocked(NativeAdrenoMethodBoMap, &mapReq, sizeof(mapReq), &mapRep, &mapLen) != 0) {
             NativeAdrenoAbiBoFree fr{rep.handle};
             callAbiLocked(NativeAdrenoMethodBoFree, &fr, sizeof(fr), nullptr, nullptr);
+            freeIovaLocked(iova, aligned);
             return false;
         }
 
@@ -752,6 +795,7 @@ struct NmV2Device {
                 cpuLen != sizeof(cpuRep) || cpuRep.token == 0) {
                 NativeAdrenoAbiBoFree fr{rep.handle};
                 callAbiLocked(NativeAdrenoMethodBoFree, &fr, sizeof(fr), nullptr, nullptr);
+                freeIovaLocked(out.iova, aligned);
                 out = {};
                 return false;
             }
@@ -764,6 +808,7 @@ struct NmV2Device {
                 callAbiLocked(NativeAdrenoMethodBoCpuUnmap, &unm, sizeof(unm), nullptr, nullptr);
                 NativeAdrenoAbiBoFree fr{rep.handle};
                 callAbiLocked(NativeAdrenoMethodBoFree, &fr, sizeof(fr), nullptr, nullptr);
+                freeIovaLocked(out.iova, aligned);
                 out = {};
                 return false;
             }
@@ -789,6 +834,7 @@ struct NmV2Device {
         size_t repLen = sizeof(rep);
         if (callAbiLocked(NativeAdrenoMethodBoImport, &req, sizeof(req), &rep, &repLen) != 0 ||
             repLen != sizeof(rep) || rep.handle == 0) {
+            freeIovaLocked(iova, bytes);
             return false;
         }
 
@@ -799,6 +845,7 @@ struct NmV2Device {
         if (callAbiLocked(NativeAdrenoMethodBoMap, &mapReq, sizeof(mapReq), &mapRep, &mapLen) != 0) {
             NativeAdrenoAbiBoFree fr{rep.handle};
             callAbiLocked(NativeAdrenoMethodBoFree, &fr, sizeof(fr), nullptr, nullptr);
+            freeIovaLocked(iova, bytes);
             return false;
         }
 
@@ -813,6 +860,8 @@ struct NmV2Device {
 
     void freeKernelBoLocked(KernelBo &bo) {
         if (!bo.handle) return;
+        const uint64_t freedIova = bo.iova;
+        const uint64_t freedBytes = bo.bytes;
         if (bo.cpuToken && bo.cpuPtr && conn) {
             IOConnectUnmapMemory64(conn, static_cast<uint32_t>(bo.cpuToken),
                                    mach_task_self(),
@@ -824,6 +873,7 @@ struct NmV2Device {
             NativeAdrenoAbiBoFree fr{bo.handle};
             callAbiLocked(NativeAdrenoMethodBoFree, &fr, sizeof(fr), nullptr, nullptr);
         }
+        freeIovaLocked(freedIova, freedBytes);
         if (liveKernelBos > 0) liveKernelBos--;
         bo = {};
     }
@@ -870,8 +920,8 @@ struct NmV2Device {
             if (trySlab(i)) return true;
         }
 
-        // Grow up to 6 hardware slabs (96 MiB GPU-mapped pool, only 6 kernel BOs).
-        if (slabs.size() < 6 && liveKernelBos < kMaxKernelBos - 8) {
+        // Grow up to 4 hardware slabs (32 MiB GPU-mapped pool, leaving SMMU table headroom for imported IOSurfaces).
+        if (slabs.size() < 4 && liveKernelBos < kMaxKernelBos - 8) {
             GpuSlab newSlab{};
             if (allocKernelBoLocked(kSlabBytes, true, newSlab.bo)) {
                 newSlab.freeList.push_back(SlabFreeBlock{0ULL, kSlabBytes});
@@ -1294,9 +1344,14 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
     const uint64_t vsVa = vsIt->second.info.gpu_va + d.vs_offset;
     const uint64_t fsVa = fsIt->second.info.gpu_va + d.fs_offset;
 
-    // Stage instruction/constant partitioning (fd5_program.c: setup_stages)
-    uint32_t vsConstLen = static_cast<uint32_t>(alignUp(std::max<uint32_t>(d.vs_constlen_vec4s, 4u), 4u) / 4u);
-    uint32_t fsConstLen = static_cast<uint32_t>(alignUp(std::max<uint32_t>(d.fs_constlen_vec4s, 4u), 4u) / 4u);
+    // Stage instruction/constant partitioning (fd5_program.c: setup_stages, units of 4 * vec4).
+    // Ensure constlen covers the non-bindless UBO pointer table (up to 32 UBOs = 16 vec4s).
+    const uint32_t vsUboOff = pipe.hasExt2 ? pipe.ext2.reserved0 : 0u;
+    const uint32_t fsUboOff = pipe.hasExt2 ? pipe.ext2.reserved1 : 0u;
+    const uint32_t vsMinVec4 = std::max<uint32_t>(d.vs_constlen_vec4s, vsUboOff + 16u);
+    const uint32_t fsMinVec4 = std::max<uint32_t>(d.fs_constlen_vec4s, fsUboOff + 16u);
+    uint32_t vsConstLen = static_cast<uint32_t>(alignUp(std::max<uint32_t>(vsMinVec4, 4u), 4u) / 4u);
+    uint32_t fsConstLen = static_cast<uint32_t>(alignUp(std::max<uint32_t>(fsMinVec4, 4u), 4u) / 4u);
     if (vsConstLen + fsConstLen > 128u) {
         vsConstLen = std::min<uint32_t>(vsConstLen, 64u);
         fsConstLen = std::min<uint32_t>(fsConstLen, 128u - vsConstLen);
@@ -1807,40 +1862,51 @@ static void emitVertexBuffersA540(Pm4Writer &w, const RecordedVertexInput &vi, N
 static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
                                  bool emitVs, bool emitFs,
                                  uint32_t vsUboPtrsOff, uint32_t fsUboPtrsOff,
-                                 NmV2Device *dev) {
-    if (!bl.poolId) return;
-    auto it = dev->resources.find(bl.poolId);
-    if (it == dev->resources.end() || !it->second.info.cpu_ptr) return;
-    const uint64_t total = it->second.info.size_bytes;
-    if (bl.poolOffset >= total) return;
-    const uint64_t avail = total - bl.poolOffset;
-    const uint64_t sliceBytes = bl.poolSliceBytes ? std::min<uint64_t>(bl.poolSliceBytes, avail) : avail;
-    const uint32_t slotCount = static_cast<uint32_t>(std::min<uint64_t>(sliceBytes / 64ULL, 200ULL));
-    const auto *slots = reinterpret_cast<const uint32_t *>(
-        static_cast<const uint8_t *>(it->second.info.cpu_ptr) + bl.poolOffset);
-
-    // 1. Scan Textures (slots 32..47 -> A540 supports 16 textures per stage)
-    int32_t maxTex = -1;
-    for (uint32_t t = 0; t < 16u && (NM_A740_SLOT_TEXTURE_BASE + t) < slotCount; ++t) {
-        const uint32_t *d = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
-        if (d[15] == kA540DescMagicTex) maxTex = static_cast<int32_t>(t);
-    }
-
-    // 2. Scan Samplers (slots 160..175, or inline samplers 176..191 fallback)
-    int32_t maxSamp = -1;
-    for (uint32_t s = 0; s < 16u && (NM_A740_SLOT_SAMPLER_BASE + s) < slotCount; ++s) {
-        const uint32_t *d = slots + (NM_A740_SLOT_SAMPLER_BASE + s) * 16u;
-        if (d[15] == kA540DescMagicSamp) maxSamp = static_cast<int32_t>(s);
-    }
-    if (maxSamp < 0) {
-        for (uint32_t s = 0; s < 16u && (NM_A740_SLOT_INLINE_SAMP_BASE + s) < slotCount; ++s) {
-            const uint32_t *d = slots + (NM_A740_SLOT_INLINE_SAMP_BASE + s) * 16u;
-            if (d[15] == kA540DescMagicSamp) maxSamp = static_cast<int32_t>(s);
+                                 const uint64_t *vsExtraUbos, const bool *vsExtraValid,
+                                 const uint64_t *fsExtraUbos, const bool *fsExtraValid,
+                                 NmV2Device *dev,
+                                 uint32_t *outTexCount, uint32_t *outSampCount,
+                                 uint32_t *outVsUboCount, uint32_t *outFsUboCount) {
+    const uint32_t *slots = nullptr;
+    uint32_t slotCount = 0;
+    if (bl.poolId) {
+        auto it = dev->resources.find(bl.poolId);
+        if (it != dev->resources.end() && it->second.info.cpu_ptr && bl.poolOffset < it->second.info.size_bytes) {
+            const uint64_t avail = it->second.info.size_bytes - bl.poolOffset;
+            const uint64_t sliceBytes = bl.poolSliceBytes ? std::min<uint64_t>(bl.poolSliceBytes, avail) : avail;
+            slotCount = static_cast<uint32_t>(std::min<uint64_t>(sliceBytes / 64ULL, 200ULL));
+            slots = reinterpret_cast<const uint32_t *>(
+                static_cast<const uint8_t *>(it->second.info.cpu_ptr) + bl.poolOffset);
         }
     }
 
+    // 1. Scan Textures (slots 32..47 -> A540 supports 16 textures per stage)
+    int32_t maxTex = -1;
+    if (slots) {
+        for (uint32_t t = 0; t < 16u && (NM_A740_SLOT_TEXTURE_BASE + t) < slotCount; ++t) {
+            const uint32_t *d = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
+            if (d[15] == kA540DescMagicTex) maxTex = static_cast<int32_t>(t);
+        }
+    }
+
+    // 2. Scan Samplers (both regular 160..175 and inline constexpr 176..191)
+    int32_t maxSamp = -1;
+    if (slots) {
+        for (uint32_t s = 0; s < 16u && (NM_A740_SLOT_SAMPLER_BASE + s) < slotCount; ++s) {
+            const uint32_t *d = slots + (NM_A740_SLOT_SAMPLER_BASE + s) * 16u;
+            if (d[15] == kA540DescMagicSamp) maxSamp = std::max(maxSamp, static_cast<int32_t>(s));
+        }
+        for (uint32_t s = 0; s < 16u && (NM_A740_SLOT_INLINE_SAMP_BASE + s) < slotCount; ++s) {
+            const uint32_t *d = slots + (NM_A740_SLOT_INLINE_SAMP_BASE + s) * 16u;
+            if (d[15] == kA540DescMagicSamp) maxSamp = std::max(maxSamp, static_cast<int32_t>(s));
+        }
+    }
+
+    if (outTexCount && maxTex >= 0) *outTexCount = std::max(*outTexCount, static_cast<uint32_t>(maxTex + 1));
+    if (outSampCount && maxSamp >= 0) *outSampCount = std::max(*outSampCount, static_cast<uint32_t>(maxSamp + 1));
+
     auto emitTexStage = [&](enum a4xx_state_block sb, uint32_t texCountReg) {
-        if (maxSamp >= 0) {
+        if (maxSamp >= 0 && slots) {
             const uint32_t n = static_cast<uint32_t>(maxSamp + 1);
             w.pkt7(CP_LOAD_STATE4, 3 + 4 * n);
             w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
@@ -1861,7 +1927,7 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
                 }
             }
         }
-        if (maxTex >= 0) {
+        if (maxTex >= 0 && slots) {
             const uint32_t n = static_cast<uint32_t>(maxTex + 1);
             w.pkt7(CP_LOAD_STATE4, 3 + 12 * n);
             w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
@@ -1891,40 +1957,53 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
     if (emitVs) emitTexStage(SB4_VS_TEX, REG_A5XX_TPL1_VS_TEX_COUNT);
     if (emitFs) emitTexStage(SB4_FS_TEX, REG_A5XX_TPL1_FS_TEX_COUNT);
 
-    // 3. Scan Buffers (slots 0..30) for UBOs and SSBOs
-    int32_t maxUbo = -1;
+    // 3. Scan Buffers (slots 0..30) for UBOs and SSBOs and merge SetShaderUbo overrides cleanly
     int32_t maxSsbo = -1;
-    for (uint32_t b = 0; b < 16u && (NM_A740_SLOT_BUFFER_BASE + b) < slotCount; ++b) {
-        const uint32_t *d = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
-        if (d[15] == kA540DescMagicUbo) maxUbo = static_cast<int32_t>(b);
-        else if (d[15] == kA540DescMagicSsbo) maxSsbo = static_cast<int32_t>(b);
+    uint64_t baseUbos[32] = {};
+    int32_t baseMaxUbo = -1;
+    if (slots) {
+        for (uint32_t b = 0; b < 31u && (NM_A740_SLOT_BUFFER_BASE + b) < slotCount; ++b) {
+            const uint32_t *d = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
+            if (d[15] == kA540DescMagicUbo) {
+                baseUbos[b] = static_cast<uint64_t>(d[0]) | (static_cast<uint64_t>(d[1]) << 32);
+                baseMaxUbo = static_cast<int32_t>(b);
+            } else if (d[15] == kA540DescMagicSsbo) {
+                maxSsbo = static_cast<int32_t>(b);
+            }
+        }
     }
 
-    if (maxUbo >= 0) {
-        const uint32_t num = static_cast<uint32_t>(maxUbo + 1);
-        const uint32_t anum = static_cast<uint32_t>(alignUp(num, 2u));
-        auto emitUboPtrs = [&](enum a4xx_state_block sb, uint32_t dstOffVec4) {
-            w.pkt7(CP_LOAD_STATE4, 3 + 2 * anum);
-            w.u32(CP_LOAD_STATE4_0_DST_OFF(dstOffVec4) |
-                  CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-                  CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
-                  CP_LOAD_STATE4_0_NUM_UNIT(anum / 2u));
-            w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
-            w.u32(0);
-            for (uint32_t b = 0; b < anum; ++b) {
-                if (b < num) {
-                    const uint32_t *d = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
-                    if (d[15] == kA540DescMagicUbo) {
-                        w.u32(d[0]); w.u32(d[1]);
-                        continue;
-                    }
+    auto emitStageUbos = [&](enum a4xx_state_block sb, uint32_t dstOffVec4,
+                             const uint64_t *extraVas, const bool *extraValid,
+                             uint32_t *outCnt) {
+        uint64_t merged[32];
+        std::memcpy(merged, baseUbos, sizeof(merged));
+        int32_t maxUbo = baseMaxUbo;
+        if (extraVas && extraValid) {
+            for (uint32_t b = 0; b < 32u; ++b) {
+                if (extraValid[b]) {
+                    merged[b] = extraVas[b];
+                    if (static_cast<int32_t>(b) > maxUbo) maxUbo = static_cast<int32_t>(b);
                 }
-                w.u32(0); w.u32(0);
             }
-        };
-        if (emitVs) emitUboPtrs(SB4_VS_SHADER, vsUboPtrsOff);
-        if (emitFs) emitUboPtrs(SB4_FS_SHADER, fsUboPtrsOff);
-    }
+        }
+        if (maxUbo < 0) return;
+        const uint32_t num = static_cast<uint32_t>(maxUbo + 1);
+        if (outCnt) *outCnt = std::max(*outCnt, num);
+        const uint32_t anum = static_cast<uint32_t>(alignUp(num, 2u));
+        w.pkt7(CP_LOAD_STATE4, 3 + 2 * anum);
+        w.u32(CP_LOAD_STATE4_0_DST_OFF(dstOffVec4) |
+              CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+              CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+              CP_LOAD_STATE4_0_NUM_UNIT(anum / 2u));
+        w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+        w.u32(0);
+        for (uint32_t b = 0; b < anum; ++b) {
+            w.u64(b < num ? merged[b] : 0ULL);
+        }
+    };
+    if (emitVs) emitStageUbos(SB4_VS_SHADER, vsUboPtrsOff, vsExtraUbos, vsExtraValid, outVsUboCount);
+    if (emitFs) emitStageUbos(SB4_FS_SHADER, fsUboPtrsOff, fsExtraUbos, fsExtraValid, outFsUboCount);
 
     if (maxSsbo >= 0) {
         const uint32_t count = static_cast<uint32_t>(maxSsbo + 1);
@@ -2243,6 +2322,7 @@ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev) {
 
     dev->vaCursor = dinfo.va_start;
     dev->vaEnd = dinfo.va_start + dinfo.va_size;
+    dev->iovaFreeList.clear();
 
     // Allocate dedicated 512 KiB PM4 IB BO and 4 KiB event/border-color BO.
     if (!dev->allocKernelBoLocked(kIbBoBytes, true, dev->ibBo)) {
@@ -3687,6 +3767,11 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
     // Phase 2: Emit real Adreno 540 (a5xx) 3D PM4 IB when render draws are present.
     uint32_t emitted3dDraws = 0;
+    uint32_t emittedIdxDraws = 0;
+    uint32_t diagTexCount = 0;
+    uint32_t diagSampCount = 0;
+    uint32_t diagVsUboCount = 0;
+    uint32_t diagFsUboCount = 0;
     uint32_t emittedIbWords = 0;
     uint32_t lastRtW = 0, lastRtH = 0;
     uint64_t lastRtTokenId = 0;
@@ -3716,17 +3801,23 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
         bool bindlessDirty[2] = {false, false};
         RecordedBindless curBindless[2] = {};
+        uint64_t extraUboVas[2][32] = {};
+        bool extraUboValid[2][32] = {};
+        bool extraUboDirty[2] = {false, false};
+
 
         std::vector<RecordedGraphicsConst> pendingConsts;
         std::vector<RecordedShaderUbo> pendingUbos;
 
         auto flushDrawState = [&]() -> bool {
             if (!inValidPass || !hasPipeline) return false;
+            bool pipeChanged = false;
             if (pipelineDirty) {
                 if (!emitPipelineA540(w, curPipeline, curPass, dev, vsConstOff, fsConstOff)) {
                     return false;
                 }
                 pipelineDirty = false;
+                pipeChanged = true;
                 // Re-emit default viewport/ds/blend if not explicitly set
                 viewportDirty = true;
                 dsDirty = true;
@@ -3748,46 +3839,42 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 emitVertexBuffersA540(w, curVertex, dev);
                 vertexDirty = false;
             }
+            for (const auto &ubo : pendingUbos) {
+                auto uit = dev->resources.find(ubo.bufId);
+                if (uit == dev->resources.end() || !uit->second.gpuMapped) continue;
+                const uint32_t st = (ubo.stage == 0u) ? 0u : 1u;
+                if (ubo.uboIdx < 32u) {
+                    extraUboVas[st][ubo.uboIdx] = uit->second.info.gpu_va + ubo.offset;
+                    extraUboValid[st][ubo.uboIdx] = true;
+                    extraUboDirty[st] = true;
+                }
+            }
+            pendingUbos.clear();
+
             const uint32_t vsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved0 : 0u;
             const uint32_t fsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved1 : 0u;
-            if (bindlessDirty[0] || bindlessDirty[1]) {
-                if (bindlessDirty[0] && bindlessDirty[1]) {
-                    emitBindlessPoolA540(w, curBindless[0], true, false, vsUboPtrsOff, fsUboPtrsOff, dev);
-                    emitBindlessPoolA540(w, curBindless[1], false, true, vsUboPtrsOff, fsUboPtrsOff, dev);
-                } else if (bindlessDirty[0]) {
-                    emitBindlessPoolA540(w, curBindless[0], true, true, vsUboPtrsOff, fsUboPtrsOff, dev);
-                } else {
-                    emitBindlessPoolA540(w, curBindless[1], false, true, vsUboPtrsOff, fsUboPtrsOff, dev);
-                }
+            const bool needVs = bindlessDirty[0] || extraUboDirty[0] || (pipeChanged && curBindless[0].poolId != 0);
+            const bool needFs = bindlessDirty[1] || extraUboDirty[1] ||
+                                (pipeChanged && (curBindless[1].poolId != 0 || curBindless[0].poolId != 0));
+            if (needVs) {
+                emitBindlessPoolA540(w, curBindless[0], true, false, vsUboPtrsOff, fsUboPtrsOff,
+                                     extraUboVas[0], extraUboValid[0], nullptr, nullptr, dev,
+                                     nullptr, nullptr, &diagVsUboCount, nullptr);
                 bindlessDirty[0] = false;
+                extraUboDirty[0] = false;
+            }
+            if (needFs) {
+                const RecordedBindless &fsBl = (curBindless[1].poolId != 0) ? curBindless[1] : curBindless[0];
+                emitBindlessPoolA540(w, fsBl, false, true, vsUboPtrsOff, fsUboPtrsOff,
+                                     nullptr, nullptr, extraUboVas[1], extraUboValid[1], dev,
+                                     &diagTexCount, &diagSampCount, nullptr, &diagFsUboCount);
                 bindlessDirty[1] = false;
+                extraUboDirty[1] = false;
             }
             for (const auto &gc : pendingConsts) {
                 emitGraphicsConstA540(w, gc);
             }
             pendingConsts.clear();
-            // Embedded shader constant UBOs (if any)
-            for (const auto &ubo : pendingUbos) {
-                auto uit = dev->resources.find(ubo.bufId);
-                if (uit == dev->resources.end() || !uit->second.gpuMapped) continue;
-                const enum a4xx_state_block sb = (ubo.stage == 0u) ? SB4_VS_SHADER : SB4_FS_SHADER;
-                const uint32_t baseOff = (ubo.stage == 0u) ? vsUboPtrsOff : fsUboPtrsOff;
-                const uint64_t va = uit->second.info.gpu_va + ubo.offset;
-                const uint32_t dstOff = baseOff + (ubo.uboIdx / 2u);
-                w.pkt7(CP_LOAD_STATE4, 3 + 4);
-                w.u32(CP_LOAD_STATE4_0_DST_OFF(dstOff) |
-                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-                      CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
-                      CP_LOAD_STATE4_0_NUM_UNIT(1));
-                w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
-                w.u32(0);
-                if (ubo.uboIdx & 1u) {
-                    w.u64(0); w.u64(va);
-                } else {
-                    w.u64(va); w.u64(0);
-                }
-            }
-            pendingUbos.clear();
             return !w.overflow;
         };
 
@@ -3821,6 +3908,11 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         pipelineDirty = false;
                         vertexDirty = false;
                         bindlessDirty[0] = bindlessDirty[1] = false;
+                        curBindless[0] = {};
+                        curBindless[1] = {};
+                        std::memset(extraUboVas, 0, sizeof(extraUboVas));
+                        std::memset(extraUboValid, 0, sizeof(extraUboValid));
+                        extraUboDirty[0] = extraUboDirty[1] = false;
                         pendingConsts.clear();
                         pendingUbos.clear();
                     }
@@ -3929,7 +4021,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     w.reg1(REG_A5XX_RB_RENDER_CNTL, 0x8u);
                     w.reg1(REG_A5XX_GRAS_SC_CNTL, 0x8u);
 
-                    w.pkt7(CP_DRAW_INDX_OFFSET, 6);
+                    w.pkt7(CP_DRAW_INDX_OFFSET, 7);
                     w.u32(CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(mapPrimType(op.arg0)) |
                           CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
                           CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(isU32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT) |
@@ -3939,7 +4031,10 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     w.u32(0); // INDX_BASE
                     w.u64(idxVa);
                     w.u32(idxBufBytes);
-                    if (!w.overflow) emitted3dDraws++;
+                    if (!w.overflow) {
+                        emitted3dDraws++;
+                        emittedIdxDraws++;
+                    }
                     break;
                 }
                 default:
@@ -3966,10 +4061,10 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
         }
         dev->draw3dSubmitCount++;
         if (dev->draw3dSubmitCount <= 8 || (dev->draw3dSubmitCount & 255ULL) == 0) {
-            dev->sendTelemetry(4, "NMV2 3D f=%llu c=%llu w=%u d=%u rt=%ux%u",
+            dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u u=%u/%u",
                                static_cast<unsigned long long>(fence),
-                               static_cast<unsigned long long>(dev->draw3dSubmitCount),
-                               emittedIbWords, emitted3dDraws, lastRtW, lastRtH);
+                               emittedIbWords, emitted3dDraws, emittedIdxDraws,
+                               diagTexCount, diagSampCount, diagVsUboCount, diagFsUboCount);
         }
     } else {
         if (!dev->submitHwNopFenceLocked(fence)) {
@@ -4178,7 +4273,7 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
                     cond(params->unnormalized_coords != 0, A5XX_TEX_SAMP_1_UNNORM_COORDS) |
                     cond(params->compare_enable != 0,
                          A5XX_TEX_SAMP_1_COMPARE_FUNC(mapCompareFunc(params->compare_func)));
-    out_dwords[2] = A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolIdx * 128u);
+    out_dwords[2] = A5XX_TEX_SAMP_2_BCOLOR_OFFSET(bcolIdx);
     out_dwords[3] = 0u;
     out_dwords[15] = kA540DescMagicSamp;
     return NM_EMIT_OK;
