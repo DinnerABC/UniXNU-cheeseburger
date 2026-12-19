@@ -36,16 +36,30 @@ struct Server {
     bool fatMounted = false;
     bool published = false;
 
-    // Active single-session TFTP read state (Qualcomm MPSS loads one file at a time)
-    uint8_t *fileBuf = nullptr;
-    size_t fileBufCap = 0;
-    size_t fileSz = 0;
-    uint32_t peerNode = 0;
-    uint32_t peerPort = 0;
-    uint32_t blkSize = 512;
-    uint16_t curBlock = 0;
-    bool active = false;
-    char curName[64] = {};
+    // Concurrent TFTP read sessions (MPSS WLAN PD loader and MCFG thread overlap!)
+    static constexpr int kMaxSessions = 4;
+    struct Session {
+        bool active = false;
+        uint8_t *fileBuf = nullptr;
+        size_t fileBufCap = 0;
+        size_t fileSz = 0;
+        uint32_t peerNode = 0;
+        uint32_t peerPort = 0;
+        uint32_t localPort = 0;
+        uint32_t blkSize = 512;
+        uint16_t curBlock = 0;
+        uint32_t seq = 0;
+        char curName[64] = {};
+    };
+    Session sessions[kMaxSessions] = {};
+    uint32_t sessionSeq = 0;
+
+    bool hasActiveSession() const {
+        for (int i = 0; i < kMaxSessions; ++i) {
+            if (sessions[i].active) return true;
+        }
+        return false;
+    }
 
     // In-memory /readwrite/ store (so WRQ->RRQ round-trips like server_check.txt & mcfg.tmp succeed)
     struct RwFile {
@@ -153,15 +167,46 @@ struct Server {
         if (logf) logf(6, "tqftp: published svc=4096 port=0x%x -> node %u (pub#%u)", kTqftpPort, dstNode, pubCnt);
     }
 
-    void closeTransfer() {
-        if (fileBuf) {
-            IOFree(fileBuf, fileBufCap);
-            fileBuf = nullptr;
-            fileBufCap = 0;
+    void closeSession(Session &s) {
+        if (s.fileBuf) {
+            IOFree(s.fileBuf, s.fileBufCap);
+            s.fileBuf = nullptr;
+            s.fileBufCap = 0;
         }
-        fileSz = 0;
-        active = false;
-        curBlock = 0;
+        s.fileSz = 0;
+        s.active = false;
+        s.curBlock = 0;
+        s.peerNode = 0;
+        s.peerPort = 0;
+    }
+
+    Session *findSession(uint32_t sn, uint32_t sp, uint32_t dp) {
+        for (int i = 0; i < kMaxSessions; ++i) {
+            Session &s = sessions[i];
+            if (s.active && s.peerNode == sn && s.peerPort == sp &&
+                (dp == 0u || s.localPort == dp)) {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    Session &allocSession(uint32_t sn, uint32_t sp) {
+        if (Session *existing = findSession(sn, sp, 0u)) {
+            closeSession(*existing);
+            return *existing;
+        }
+        int pick = -1;
+        uint32_t oldestSeq = 0xffffffffu;
+        for (int i = 0; i < kMaxSessions; ++i) {
+            if (!sessions[i].active) { pick = i; break; }
+            if (sessions[i].seq < oldestSeq) { oldestSeq = sessions[i].seq; pick = i; }
+        }
+        if (pick < 0) pick = 0;
+        closeSession(sessions[pick]);
+        sessions[pick].localPort = kTqftpXferPort + uint32_t(pick);
+        sessions[pick].seq = ++sessionSeq;
+        return sessions[pick];
     }
 
     void sendError(uint32_t dn, uint32_t dp, uint32_t sp, uint16_t code, const char *msg) {
@@ -176,19 +221,19 @@ struct Server {
         errCnt++;
     }
 
-    void sendDataBlock(uint16_t blk) {
-        if (!active || !fileBuf) return;
-        size_t off = size_t(blk - 1u) * blkSize;
-        size_t rem = (off < fileSz) ? (fileSz - off) : 0;
-        size_t chunk = rem > blkSize ? blkSize : rem;
+    void sendDataBlock(Session &s, uint16_t blk) {
+        if (!s.active || !s.fileBuf) return;
+        size_t off = size_t(blk - 1u) * s.blkSize;
+        size_t rem = (off < s.fileSz) ? (s.fileSz - off) : 0;
+        size_t chunk = rem > s.blkSize ? s.blkSize : rem;
         size_t pktLen = 4u + chunk;
         uint8_t *pkt = static_cast<uint8_t *>(IOMalloc(pktLen));
         if (!pkt) return;
         put16be(pkt + 0, 3u); // TFTP DATA
         put16be(pkt + 2, blk);
-        if (chunk) memcpy(pkt + 4, fileBuf + off, chunk);
-        curBlock = blk;
-        sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, peerNode, peerPort, pkt, pktLen);
+        if (chunk) memcpy(pkt + 4, s.fileBuf + off, chunk);
+        s.curBlock = blk;
+        sendQrtrV1(kQrtrTypeData, kLocalNode, s.localPort, s.peerNode, s.peerPort, pkt, pktLen);
         IOFree(pkt, pktLen);
     }
 
@@ -266,8 +311,7 @@ struct Server {
         base = base ? base + 1 : path;
         if (logf) logf(6, "tqftp: RRQ '%s' blk=%u from %u:%x", path, reqBlk, sn, sp);
 
-        closeTransfer();
-        // Single 4 MiB buffer (wlanmdsp.mbn is 3.2 MiB)
+        // Single 4 MiB scratch buffer (wlanmdsp.mbn is 3.2 MiB); shrink small files after read
         constexpr size_t kMaxFile = 4u * 1024u * 1024u;
         uint8_t *tmp = static_cast<uint8_t *>(IOMalloc(kMaxFile));
         if (!tmp) { sendError(sn, sp, kTqftpPort, 3, "oom"); return; }
@@ -305,15 +349,30 @@ struct Server {
         size_t sliceLen = got - sliceOff;
         if (wantRsize && reqRsize < sliceLen) sliceLen = size_t(reqRsize);
         if (sliceOff && sliceLen) memmove(tmp, tmp + sliceOff, sliceLen);
-        fileBuf = tmp;
-        fileBufCap = kMaxFile;
-        fileSz = sliceLen;
-        peerNode = sn;
-        peerPort = sp;
-        blkSize = reqBlk;
-        active = true;
-        snprintf(curName, sizeof(curName), "%s", base);
-        if (logf) logf(6, "tqftp: loaded '%s' (%zu B, slice=%zu@%zu), blk=%u", base, got, sliceLen, sliceOff, blkSize);
+
+        size_t bufCap = kMaxFile;
+        if (sliceLen <= 65536u) {
+            size_t smallCap = sliceLen ? sliceLen : 16u;
+            uint8_t *small = static_cast<uint8_t *>(IOMalloc(smallCap));
+            if (small) {
+                if (sliceLen) memcpy(small, tmp, sliceLen);
+                IOFree(tmp, kMaxFile);
+                tmp = small;
+                bufCap = smallCap;
+            }
+        }
+
+        Session &s = allocSession(sn, sp);
+        s.fileBuf = tmp;
+        s.fileBufCap = bufCap;
+        s.fileSz = sliceLen;
+        s.peerNode = sn;
+        s.peerPort = sp;
+        s.blkSize = reqBlk;
+        s.active = true;
+        snprintf(s.curName, sizeof(s.curName), "%s", base);
+        if (logf) logf(6, "tqftp: loaded '%s' (%zu B, slice=%zu@%zu), blk=%u port=0x%x",
+                       base, got, sliceLen, sliceOff, s.blkSize, s.localPort);
 
         if (wantBlk || wantTsize || wantWsize || wantTimeout || wantRsize || wantSeek) {
             uint8_t oack[192] = {};
@@ -328,16 +387,16 @@ struct Server {
                     memcpy(oack + o, num, vl); o += vl;
                 }
             };
-            if (wantBlk) addOpt("blksize", blkSize);
+            if (wantBlk) addOpt("blksize", s.blkSize);
             if (wantTimeout) addOpt("timeoutms", reqTimeout);
-            if (wantTsize) addOpt("tsize", uint32_t(fileSz));
+            if (wantTsize) addOpt("tsize", uint32_t(s.fileSz));
             if (wantWsize) addOpt("wsize", 1u);
-            if (wantRsize) addOpt("rsize", uint32_t(fileSz));
+            if (wantRsize) addOpt("rsize", uint32_t(s.fileSz));
             if (wantSeek) addOpt("seek", uint32_t(sliceOff));
-            curBlock = 0;
-            sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, oack, o);
+            s.curBlock = 0;
+            sendQrtrV1(kQrtrTypeData, kLocalNode, s.localPort, sn, sp, oack, o);
         } else {
-            sendDataBlock(1u);
+            sendDataBlock(s, 1u);
         }
     }
 
@@ -371,7 +430,10 @@ struct Server {
             publish(sn, true);
             return false;
         }
-        if (type != kQrtrTypeData || (dp != kTqftpPort && dp != kTqftpXferPort))
+        bool isTqftpPort = (dp == kTqftpPort) ||
+                           (dp >= kTqftpXferPort && dp < kTqftpXferPort + uint32_t(kMaxSessions)) ||
+                           (dp == kTqftpXferPort + uint32_t(kMaxSessions)); // WRQ port
+        if (type != kQrtrTypeData || !isTqftpPort)
             return false;
         if (hl + psz > len || psz < 2)
             return true;
@@ -384,6 +446,7 @@ struct Server {
             sendQrtrV1(kQrtrTypeResumeTx, kLocalNode, kQrtrPortCtrl, sn, kQrtrPortCtrl, r, sizeof(r));
         }
 
+        const uint32_t wrqLocalPort = kTqftpXferPort + uint32_t(kMaxSessions);
         const uint8_t *pl = b + hl;
         uint16_t op = rd16be(pl);
         if (op == 1u) { // RRQ
@@ -438,12 +501,12 @@ struct Server {
                 if (wantTimeout) addOpt("timeoutms", reqTimeout);
                 if (wantTsize) addOpt("tsize", reqTsize);
                 if (wantWsize) addOpt("wsize", 1u);
-                sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, oack, o);
+                sendQrtrV1(kQrtrTypeData, kLocalNode, wrqLocalPort, sn, sp, oack, o);
             } else {
                 uint8_t ack[4] = {};
                 put16be(ack + 0, 4u); // TFTP ACK
                 put16be(ack + 2, 0u); // block 0
-                sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, ack, sizeof(ack));
+                sendQrtrV1(kQrtrTypeData, kLocalNode, wrqLocalPort, sn, sp, ack, sizeof(ack));
             }
         } else if (op == 3u && psz >= 4) { // DATA (for WRQ): store in RAM slot and ACK
             uint16_t blk = rd16be(pl + 2);
@@ -460,27 +523,30 @@ struct Server {
             uint8_t ack[4] = {};
             put16be(ack + 0, 4u); // TFTP ACK
             put16be(ack + 2, blk);
-            sendQrtrV1(kQrtrTypeData, kLocalNode, kTqftpXferPort, sn, sp, ack, sizeof(ack));
+            sendQrtrV1(kQrtrTypeData, kLocalNode, wrqLocalPort, sn, sp, ack, sizeof(ack));
             if (dlen < wrqBlk) {
                 doneCnt++;
                 wrqSlot = -1;
             }
         } else if (op == 4u && psz >= 4) { // ACK
             uint16_t ackBlk = rd16be(pl + 2);
-            if (active && sn == peerNode && sp == peerPort) {
-                size_t sentBytes = size_t(ackBlk) * blkSize;
-                if (ackBlk > 0 && sentBytes >= fileSz &&
-                    ((fileSz % blkSize) != 0 || sentBytes > fileSz)) {
+            Session *s = findSession(sn, sp, dp);
+            if (s) {
+                size_t sentBytes = size_t(ackBlk) * s->blkSize;
+                if (ackBlk > 0 && sentBytes >= s->fileSz &&
+                    ((s->fileSz % s->blkSize) != 0 || sentBytes > s->fileSz)) {
                     doneCnt++;
-                    if (logf) logf(6, "tqftp: DONE %s (%zu B, %u blks)", curName, fileSz, ackBlk);
-                    closeTransfer();
+                    if (logf) logf(6, "tqftp: DONE %s (%zu B, %u blks)", s->curName, s->fileSz, ackBlk);
+                    closeSession(*s);
                 } else {
-                    sendDataBlock(uint16_t(ackBlk + 1u));
+                    sendDataBlock(*s, uint16_t(ackBlk + 1u));
                 }
             }
         } else if (op == 5u) { // ERROR
             if (logf) logf(4, "tqftp: peer ERROR from %u:%x", sn, sp);
-            closeTransfer();
+            if (Session *s = findSession(sn, sp, dp)) {
+                closeSession(*s);
+            }
         }
         return true;
     }
