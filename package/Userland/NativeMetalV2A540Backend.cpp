@@ -136,6 +136,8 @@ struct BatchOp {
 
 } // namespace
 
+static std::atomic<uint32_t> gA540TelemetryConn{0};
+
 struct NmV2Device {
     std::mutex lock;
     io_service_t accelPort = 0;
@@ -660,6 +662,7 @@ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev) {
     io_connect_t telem = 0;
     if (IOServiceOpen(dev->accelPort, mach_task_self(), 0x4148u, &telem) == KERN_SUCCESS && telem) {
         dev->telemetryConn = telem;
+        gA540TelemetryConn.store(static_cast<uint32_t>(telem), std::memory_order_relaxed);
     }
 
     // Open exclusive Adreno 540 GPU client (0x4147).
@@ -750,6 +753,8 @@ void nm_v2_device_destroy(NmV2Device *dev) {
             dev->conn = 0;
         }
         if (dev->telemetryConn) {
+            uint32_t expected = static_cast<uint32_t>(dev->telemetryConn);
+            gA540TelemetryConn.compare_exchange_strong(expected, 0u, std::memory_order_relaxed);
             IOServiceClose(dev->telemetryConn);
             dev->telemetryConn = 0;
         }
@@ -2132,6 +2137,18 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
                     ((params->mip_filter & 3u) << 4) | ((params->addr_s & 7u) << 8) |
                     ((params->addr_t & 7u) << 11) | ((params->addr_r & 7u) << 14);
     return NM_EMIT_OK;
+}
+
+void nm_v2_a540_diag_meta(uint64_t handle, const char *text) {
+    const uint32_t c = gA540TelemetryConn.load(std::memory_order_relaxed);
+    if (!c || !text) return;
+    NativeAdrenoAbiMetadata meta{};
+    meta.handle = handle;
+    meta.bytes = static_cast<uint32_t>(strnlen(text, 63));
+    std::memcpy(meta.text, text, meta.bytes);
+    IOConnectCallMethod(static_cast<io_connect_t>(c), NativeAdrenoMethodSetMetadata,
+                        nullptr, 0, &meta, sizeof(meta),
+                        nullptr, nullptr, nullptr, nullptr);
 }
 
 } // extern "C"
