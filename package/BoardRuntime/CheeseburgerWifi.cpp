@@ -1455,11 +1455,14 @@ extern "C" void sheng_wifi_wake(void) {
 }
 
 extern "C" void cheeseburger_wifi_probe(void) {
-    uint32_t en = 0;
-    PE_parse_boot_argn("cb-wifi", &en, sizeof(en));
-    if (en != 1) return;
-    thread_t t = nullptr;
-    if (kernel_thread_start(wifiWorkerThread, nullptr, &t) == KERN_SUCCESS) {
-        thread_deallocate(t);
-    }
+    // Temporarily disabled while WCN3990 CE2 post-desktop hang is paused.
+    // To re-enable, uncomment the cb-wifi boot-arg gate below and pack with --kernel-arg cb-wifi=1.
+    // uint32_t en = 0;
+    // PE_parse_boot_argn("cb-wifi", &en, sizeof(en));
+    // if (en != 1) return;
+    // thread_t t = nullptr;
+    // if (kernel_thread_start(wifiWorkerThread, nullptr, &t) == KERN_SUCCESS) {
+    //     thread_deallocate(t);
+    // }
+    (void)&wifiWorkerThread;
 }
