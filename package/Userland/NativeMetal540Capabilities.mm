@@ -237,6 +237,11 @@ BOOL query(id self, SEL command) {
     if (!entry) std::abort();
     return entry->supported ? YES : NO;
 }
+BOOL queryNo(id self, SEL command) {
+    (void)self;
+    (void)command;
+    return NO;
+}
 bool validatePolicy() {
     size_t yes = 0;
     for (size_t i=0; i<QueryCount; ++i) {
@@ -287,20 +292,26 @@ bool NativeMetal540InstallQueries(Class subclass, Class base,
         class_getSuperclass(subclass)!=base ||
         std::strncmp(class_getName(subclass),"NativeMetal540",14) ||
         objc_lookUpClass(class_getName(subclass))) return fail(Status::InvalidClass);
-    if (class_getInstanceSize(base)!=TargetBaseInstanceSize ||
-        class_getInstanceSize(subclass)!=TargetBaseInstanceSize)
+    const size_t baseSize=class_getInstanceSize(base);
+    const bool isIOS16=(baseSize==TargetBaseInstanceSizeIOS16);
+    if ((!isIOS16 && baseSize!=TargetBaseInstanceSize) ||
+        class_getInstanceSize(subclass)!=baseSize)
         return fail(Status::BaseSizeMismatch);
     unsigned int baseCount=0,subCount=0;
     Method *baseMethods=class_copyMethodList(base,&baseCount);
     Method *subMethods=class_copyMethodList(subclass,&subCount);
     Status error=Status::Ok; const char *bad=nullptr;
     // Direct/own methods only, NOT class_getInstanceMethod's inherited fallback.
+    bool presentOnBase[QueryCount]{};
     for (size_t i=0; i<QueryCount; ++i) {
         const Entry &entry=Policy[i]; SEL selector=sel_registerName(entry.selector);
         Method method=nullptr;
         for (unsigned int j=0; j<baseCount; ++j)
             if (sel_isEqual(method_getName(baseMethods[j]),selector)) method=baseMethods[j];
-        if (!method) { error=Status::BaseMethodMissing; bad=entry.selector; break; }
+        if (!method) {
+            if (isIOS16 && !entry.supported) continue;
+            error=Status::BaseMethodMissing; bad=entry.selector; break;
+        }
         const char *type=method_getTypeEncoding(method);
         if (!type || std::strcmp(type,entry.type)) {
             error=Status::TypeMismatch; bad=entry.selector; break;
@@ -310,18 +321,48 @@ bool NativeMetal540InstallQueries(Class subclass, Class base,
                 error=Status::SubclassMethodExists; bad=entry.selector; break;
             }
         if (error!=Status::Ok) break;
+        presentOnBase[i]=true;
         ++report.checked;
+    }
+    if (error==Status::Ok && isIOS16 && report.checked < 179) {
+        error=Status::BaseMethodMissing; bad="ios16-supports-count";
+    }
+    // On iOS 16.7 (20H392), collect any extra 0-arg B16@0:8 supports* methods
+    // on _MTLDevice not in the 21H461 table (specifically supportsRaytracing)
+    // so they are overridden to NO instead of hitting uninitialized self+0x160.
+    SEL extraSupports[32]{};
+    size_t extraCount=0;
+    if (error==Status::Ok && isIOS16) {
+        for (unsigned int j=0; j<baseCount; ++j) {
+            SEL s=method_getName(baseMethods[j]);
+            const char *name=sel_getName(s);
+            const char *type=method_getTypeEncoding(baseMethods[j]);
+            if (!name || std::strncmp(name,"supports",8) || std::strchr(name,':')) continue;
+            if (!type || std::strcmp(type,"B16@0:8")) continue;
+            if (find(name)) continue;
+            if (extraCount < 32) extraSupports[extraCount++]=s;
+        }
     }
     std::free(baseMethods); std::free(subMethods);
     if (error!=Status::Ok) return fail(error,bad);
     report.preflightComplete=true;
-    for (const Entry &entry : Policy) {
+    for (size_t i=0; i<QueryCount; ++i) {
+        if (!presentOnBase[i]) continue;
+        const Entry &entry=Policy[i];
         if (!class_addMethod(subclass,sel_registerName(entry.selector),
                              reinterpret_cast<IMP>(query),entry.type)) {
             report.discardSubclass=true;
             return fail(Status::AddMethodFailed,entry.selector);
         }
         ++report.installed; report.supported+=entry.supported;
+    }
+    for (size_t i=0; i<extraCount; ++i) {
+        if (!class_addMethod(subclass,extraSupports[i],
+                             reinterpret_cast<IMP>(queryNo),"B16@0:8")) {
+            report.discardSubclass=true;
+            return fail(Status::AddMethodFailed,sel_getName(extraSupports[i]));
+        }
+        ++report.installed;
     }
     report.status=Status::Ok; return true;
 }
