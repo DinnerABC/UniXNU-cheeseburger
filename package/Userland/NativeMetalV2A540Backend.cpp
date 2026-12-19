@@ -1805,7 +1805,9 @@ static void emitVertexBuffersA540(Pm4Writer &w, const RecordedVertexInput &vi, N
 }
 
 static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
-                                 bool emitVs, bool emitFs, NmV2Device *dev) {
+                                 bool emitVs, bool emitFs,
+                                 uint32_t vsUboPtrsOff, uint32_t fsUboPtrsOff,
+                                 NmV2Device *dev) {
     if (!bl.poolId) return;
     auto it = dev->resources.find(bl.poolId);
     if (it == dev->resources.end() || !it->second.info.cpu_ptr) return;
@@ -1901,9 +1903,9 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
     if (maxUbo >= 0) {
         const uint32_t num = static_cast<uint32_t>(maxUbo + 1);
         const uint32_t anum = static_cast<uint32_t>(alignUp(num, 2u));
-        auto emitUboPtrs = [&](enum a4xx_state_block sb) {
+        auto emitUboPtrs = [&](enum a4xx_state_block sb, uint32_t dstOffVec4) {
             w.pkt7(CP_LOAD_STATE4, 3 + 2 * anum);
-            w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
+            w.u32(CP_LOAD_STATE4_0_DST_OFF(dstOffVec4) |
                   CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
                   CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                   CP_LOAD_STATE4_0_NUM_UNIT(anum / 2u));
@@ -1920,8 +1922,8 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
                 w.u32(0); w.u32(0);
             }
         };
-        if (emitVs) emitUboPtrs(SB4_VS_SHADER);
-        if (emitFs) emitUboPtrs(SB4_FS_SHADER);
+        if (emitVs) emitUboPtrs(SB4_VS_SHADER, vsUboPtrsOff);
+        if (emitFs) emitUboPtrs(SB4_FS_SHADER, fsUboPtrsOff);
     }
 
     if (maxSsbo >= 0) {
@@ -3746,14 +3748,16 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 emitVertexBuffersA540(w, curVertex, dev);
                 vertexDirty = false;
             }
+            const uint32_t vsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved0 : 0u;
+            const uint32_t fsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved1 : 0u;
             if (bindlessDirty[0] || bindlessDirty[1]) {
                 if (bindlessDirty[0] && bindlessDirty[1]) {
-                    emitBindlessPoolA540(w, curBindless[0], true, false, dev);
-                    emitBindlessPoolA540(w, curBindless[1], false, true, dev);
+                    emitBindlessPoolA540(w, curBindless[0], true, false, vsUboPtrsOff, fsUboPtrsOff, dev);
+                    emitBindlessPoolA540(w, curBindless[1], false, true, vsUboPtrsOff, fsUboPtrsOff, dev);
                 } else if (bindlessDirty[0]) {
-                    emitBindlessPoolA540(w, curBindless[0], true, true, dev);
+                    emitBindlessPoolA540(w, curBindless[0], true, true, vsUboPtrsOff, fsUboPtrsOff, dev);
                 } else {
-                    emitBindlessPoolA540(w, curBindless[1], false, true, dev);
+                    emitBindlessPoolA540(w, curBindless[1], false, true, vsUboPtrsOff, fsUboPtrsOff, dev);
                 }
                 bindlessDirty[0] = false;
                 bindlessDirty[1] = false;
@@ -3767,8 +3771,9 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 auto uit = dev->resources.find(ubo.bufId);
                 if (uit == dev->resources.end() || !uit->second.gpuMapped) continue;
                 const enum a4xx_state_block sb = (ubo.stage == 0u) ? SB4_VS_SHADER : SB4_FS_SHADER;
+                const uint32_t baseOff = (ubo.stage == 0u) ? vsUboPtrsOff : fsUboPtrsOff;
                 const uint64_t va = uit->second.info.gpu_va + ubo.offset;
-                const uint32_t dstOff = ubo.uboIdx / 2u;
+                const uint32_t dstOff = baseOff + (ubo.uboIdx / 2u);
                 w.pkt7(CP_LOAD_STATE4, 3 + 4);
                 w.u32(CP_LOAD_STATE4_0_DST_OFF(dstOff) |
                       CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
