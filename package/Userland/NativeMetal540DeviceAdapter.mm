@@ -43,6 +43,7 @@ struct Limits {
 };
 static_assert(sizeof(Limits)==264&&offsetof(Limits,maxBufferLength)==256&&offsetof(Limits,maxTextureWidth2D)==132,"original21H461limits");
 const char *limitsType="r^{?=IIIIIIIIIIIIIIIIIIIIIIIIIIffIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIQ}16@0:8";
+const char *limitsType16="r^{?=IIIIIIIIIIIIIIIIIIIIIIIIIIffIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIQ}16@0:8";
 char contextKey;
 Class adapterClass=nullptr;
 std::mutex classLock;
@@ -254,11 +255,18 @@ static id createInitializedBackend(id ownedBackend,uint32_t service,bool desktop
     auto fail=[&](NSString *why)->id{if(error)*error=[NSError errorWithDomain:@"Native540DeviceAdapter" code:-5500 userInfo:@{NSLocalizedDescriptionKey:why}];return nil;};
     if(!backend||!service)return fail(@"Missing owned native backend or accelerator");
     Class base=objc_lookUpClass("_MTLDevice");
+    const char *activeLimitsType=limitsType;
+    const char *adapterClassName="NativeMetal540InitializedDevice21H461";
 #ifndef NATIVE540_DESKTOP_HOST_MODEL
     Method lm=base?class_getInstanceMethod(base,sel_registerName("limits")):nullptr;
     NSOperatingSystemVersion version=NSProcessInfo.processInfo.operatingSystemVersion;
-    if(version.majorVersion!=17||version.minorVersion!=7)return fail(@"Only qualified17.7 target is admitted");
-    if(!base||class_getInstanceSize(base)!=536||!lm||strcmp(method_getTypeEncoding(lm),limitsType))return fail(@"Target21H461 Metal layout/encoding mismatch");
+    const bool isIOS16=(version.majorVersion==16&&version.minorVersion==7);
+    const bool isIOS17=(version.majorVersion==17&&version.minorVersion==7);
+    if(!isIOS16&&!isIOS17)return fail(@"Only qualified 16.7 or 17.7 target is admitted");
+    const size_t expectedSize=isIOS16?528u:536u;
+    activeLimitsType=isIOS16?limitsType16:limitsType;
+    adapterClassName=isIOS16?"NativeMetal540InitializedDevice20H392":"NativeMetal540InitializedDevice21H461";
+    if(!base||class_getInstanceSize(base)!=expectedSize||!lm||strcmp(method_getTypeEncoding(lm),activeLimitsType))return fail(@"Target Metal layout/encoding mismatch");
     const struct {const char *name,*type;} required[]={
         {"initFeatureQueries","v16@0:8"},{"initGPUFamilySupport","v16@0:8"}};
     for(const auto &q:required){Method m=class_getInstanceMethod(base,sel_registerName(q.name));
@@ -267,7 +275,7 @@ static id createInitializedBackend(id ownedBackend,uint32_t service,bool desktop
     {
         std::lock_guard<std::mutex> guard(classLock);
         if(!adapterClass){
-            Class cls=objc_allocateClassPair(base,"NativeMetal540InitializedDevice21H461",0);if(!cls)return fail(@"Adapter class allocation failed");
+            Class cls=objc_allocateClassPair(base,adapterClassName,0);if(!cls)return fail(@"Adapter class allocation failed");
 #ifndef NATIVE540_DESKTOP_HOST_MODEL
             NativeMetal540Capabilities::Report report{};
             NativeMetal540Capabilities::Evidence evidence(NativeMetal540Capabilities::LinearRGBA8RasterCode|
@@ -276,7 +284,7 @@ static id createInitializedBackend(id ownedBackend,uint32_t service,bool desktop
 #endif
             unsigned count=0;Method *methods=class_copyMethodList(Native540AdapterMethods.class,&count);bool ok=true;
             for(unsigned i=0;i<count&&ok;++i){SEL s=method_getName(methods[i]);const char *types=method_getTypeEncoding(methods[i]);
-                if(s==sel_registerName("limits"))types=limitsType;
+                if(s==sel_registerName("limits"))types=activeLimitsType;
                 ok=class_addMethod(cls,s,method_getImplementation(methods[i]),types);}
             free(methods);if(!ok){objc_disposeClassPair(cls);return fail(@"Adapter method installation failed");}
             // Unknown selectors on the system device must never escape into a

@@ -41,6 +41,7 @@ extern "C" void native_legacy_retirement_observed(IOService *);
 // the firmware buffer through the MMSS SMMU's MDP context, then restore.
 extern "C" int cheeseburger_dpu_smmu_identity(uint64_t,uint32_t);
 extern volatile uint32_t native_adreno_dpu[16];
+extern "C" volatile uint64_t native_adreno_service_stats[20] __attribute__((weak_import));
 // Scanout writes go through a cacheable mapping and are cleaned once per frame:
 // the write-combining mapping costs about 0.9 s per 1080x1920 frame on this
 // board because every 64-bit store is a separate uncached transaction.
@@ -206,7 +207,7 @@ extern "C" void p21_swap_debug_observed(bool,unsigned,const void *,const void *)
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
-    uint32_t scanBudget=32;
+    uint32_t scanBudget=4;
     unsigned char *scaleRow=nullptr; uint64_t scaleRowBytes=0;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
     bool primary=false;
@@ -508,10 +509,12 @@ public:
             if(!native_legacy_prepare_scanout()){OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             flippath::ensureGop();
             uint64_t begin;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(begin));
-            const uint64_t activeSrc=(uint64_t)sourceHeight*sourceStride;
-            const unsigned flushSrcLen=(unsigned)(activeSrc<source->getLength()?activeSrc:source->getLength());
-            flush_dcache((vm_offset_t)source->getVirtualAddress(),flushSrcLen,FALSE);
-            __asm__ volatile("dsb sy" ::: "memory");
+            if(&native_adreno_service_stats[0] && native_adreno_service_stats[6]) {
+                const uint64_t activeSrc=(uint64_t)sourceHeight*sourceStride;
+                const unsigned flushSrcLen=(unsigned)(activeSrc<source->getLength()?activeSrc:source->getLength());
+                flush_dcache((vm_offset_t)source->getVirtualAddress(),flushSrcLen,FALSE);
+                __asm__ volatile("dsb sy" ::: "memory");
+            }
             bool copied=p21_scale_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,sourceWidth,sourceHeight,width,height,scaleRow,scaleRowBytes);
@@ -557,8 +560,10 @@ public:
         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
-        flush_dcache((vm_offset_t)source->getVirtualAddress(),(unsigned)source->getLength(),FALSE);
-        __asm__ volatile("dsb sy" ::: "memory");
+        if(&native_adreno_service_stats[0] && native_adreno_service_stats[6]) {
+            flush_dcache((vm_offset_t)source->getVirtualAddress(),(unsigned)source->getLength(),FALSE);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
         if(!native_legacy_copy_layout(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
             bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
             source->getLength(),sourceStride,width,height)) {
@@ -596,7 +601,7 @@ public:
         }
         if(stored==UINT64_MAX) {
             shadowValid=false;
-            if(!native_legacy_copy_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+            if(!native_legacy_copy_pixels_cached(reinterpret_cast<void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
                 source->getLength(),sourceStride,width,height)) {
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;

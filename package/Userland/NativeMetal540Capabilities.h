@@ -35,6 +35,7 @@ struct Report {
 };
 constexpr size_t QueryCount = 195;
 constexpr size_t TargetBaseInstanceSize = 536;
+constexpr size_t TargetBaseInstanceSizeIOS16 = 528;
 const Entry *entries();
 size_t count();
 uint32_t minimumEvidenceFlags();

@@ -46,6 +46,74 @@ static const unsigned gpuRegs[]={0x0,0x4,0x10c,0x24c,0x250,0x254,0x13d4,0x14c0,0
 static const unsigned smmuRegs[]={0x0,0x20,0x24,0x28,0x800,0xc00,0x8000,0x8010,0x8020,
  0x8024,0x8028,0x8030,0x8038,0x803c,0x8058};
 
+static void boostGpuClock(W &cc, unsigned targetMhz){
+ // Opt-in MSM8998 GPUCC Fabia PLL0 enable + GFX3D RCG switch.
+ // Linux v5.18 gpucc-msm8998.c:
+ //   gpupll0: base 0x0 (FABIA): MODE=0x0, L_VAL=0x4, USER_CTL=0xc, OPMODE=0x38, FRAC=0x40
+ //   gpupll0_out_even: USER_CTL[11:8]=0x1 (div 2), USER_CTL[2:0]=0x7 (OUT_MASK)
+ //   gfx3d_clk_src: CMD_RCGR=0x1070, CFG_RCGR=0x1074, src=1 (GPUPLL0_OUT_EVEN), hid_div=3 (div 2)
+ //   Total divider = 2 * 2 = 4 => GFX3D_MHz = 19.2 * L / 4 = 4.8 * L.
+ // Clamp L to [26, 74] (124.8..355.2 MHz) to stay safely inside boot VDD_GPU_GX.
+ const uint32_t cxo=rd(cc,0x1020);
+ if(!(cxo&1u)||((cxo>>31)&1u)){
+  IOLog("CB GPU clk: skip (cxo=%x)\n",cxo);
+  return;
+ }
+ unsigned lval=(targetMhz*10u+24u)/48u; // round(targetMhz / 4.8)
+ if(lval<26u)lval=26u;
+ if(lval>74u)lval=74u;
+ const uint32_t preMode=rd(cc,0x0), preL=rd(cc,0x4), preCfg=rd(cc,0x1074);
+ // Put PLL into standby/reset before updating L/FRAC/USER_CTL.
+ wr(cc,0x0,preMode & ~1u);        // clear PLL_OUTCTRL
+ wr(cc,0x38,0u);                  // FABIA_OPMODE_STANDBY
+ wr(cc,0x4,lval);                 // PLL_L_VAL
+ wr(cc,0x40,0u);                  // PLL_FRAC = 0 (integer mode)
+ uint32_t uctl=rd(cc,0xc);
+ uctl=(uctl & ~0xf07u) | 0x107u;  // post_div_even=0x1 (div 2), OUT_MASK=0x7
+ wr(cc,0xc,uctl);
+ // Deassert reset & bypass, then enter RUN mode and wait for PLL_LOCK_DET (BIT 31).
+ wr(cc,0x0,(rd(cc,0x0) & ~1u) | 0x6u); // PLL_RESET_N (BIT2) | PLL_BYPASSNL (BIT1)
+ IODelay(50);
+ wr(cc,0x38,1u);                  // FABIA_OPMODE_RUN
+ bool locked=false;
+ for(unsigned i=0;i<500;++i){
+  if(rd(cc,0x0)&0x80000000u){locked=true;break;}
+  IODelay(10);
+ }
+ if(!locked){
+  wr(cc,0x38,0u);
+  wr(cc,0x0,0u);
+  IOLog("CB GPU clk: pll0 lock timeout L=%u mode=%x op=%x (stay on XO)\n",
+   lval,rd(cc,0x0),rd(cc,0x38));
+  return;
+ }
+ wr(cc,0x0,rd(cc,0x0)|1u);        // enable PLL_OUTCTRL
+ (void)rd(cc,0x0);
+ IODelay(10);
+ // Switch GFX3D RCG to GPUPLL0_OUT_EVEN (src=1) with hid_div=3 (div 2).
+ wr(cc,0x1074,(1u<<8)|3u);
+ wr(cc,0x1070,1u);                // CMD_UPDATE
+ bool updated=false;
+ for(unsigned i=0;i<200;++i){
+  if(!(rd(cc,0x1070)&1u)){updated=true;break;}
+  IODelay(10);
+ }
+ const uint32_t postGfx=rd(cc,0x1098);
+ if(!updated||((postGfx>>31)&1u)){
+  // Roll back to XO (src=0, div=0) on RCG update timeout or halted branch.
+  wr(cc,0x1074,0u);
+  wr(cc,0x1070,1u);
+  for(unsigned i=0;i<200 && (rd(cc,0x1070)&1u);++i)IODelay(10);
+  wr(cc,0x0,rd(cc,0x0)&~1u);
+  IOLog("CB GPU clk: rcg switch failed upd=%u gfx=%x (rolled back to XO)\n",
+   updated?1u:0u,postGfx);
+  return;
+ }
+ const unsigned actualMhz=(lval*48u+5u)/10u;
+ IOLog("CB GPU clk: boosted ~%uMHz (req=%u L=%u->%u mode=%x->%x cfg=%x->%x gfx=%x)\n",
+  actualMhz,targetMhz,preL,lval,preMode,rd(cc,0x0),preCfg,rd(cc,0x1074),postGfx);
+}
+
 static void worker(void*,wait_result_t){
  unsigned delay=60;PE_parse_boot_argn("cheeseburger-gpu-probe",&delay,sizeof delay);
  if(delay>600)delay=600;
@@ -83,6 +151,12 @@ static void worker(void*,wait_result_t){
  bool gfxOn=(gfx&1u)&&!((gfx>>31)&1u);
  cb_gpu[62]=(ahb?1u:0u)|(cxOn?2u:0u)|(gxOn?4u:0u)|(gfxOn?8u:0u);
  if(!(gxOn&&gfxOn)){cb_gpu[63]=2;return;}
+ unsigned gpuClkMhz=0;
+ if(PE_parse_boot_argn("cheeseburger-gpu-clk",&gpuClkMhz,sizeof gpuClkMhz)&&gpuClkMhz){
+  boostGpuClock(cc,gpuClkMhz);
+  // Refresh GPUCC snapshot so SHLOG001 records the live post-boost PLL/RCG state.
+  for(unsigned i=0;i<sizeof gpuccRegs/sizeof gpuccRegs[0];++i)cb_gpu[4+i]=rd(cc,gpuccRegs[i]);
+ }
  fill(28,45,0xdeadbeef);
  W gp;if(!mapw(gp,0x5000000,0x40000)){cb_gpu[61]=0xfffffffd;cb_gpu[63]=2;return;}
  for(unsigned i=0;i<sizeof gpuRegs/sizeof gpuRegs[0];++i)cb_gpu[28+i]=rd(gp,gpuRegs[i]);
