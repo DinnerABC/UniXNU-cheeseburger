@@ -17,6 +17,115 @@ static struct resource g_snoc_mem_res;
 static struct platform_device g_snoc_msa_pdev;
 static int g_snoc_probed;
 
+/* Strict IRQF_NO_AUTOEN + power-state gate for WCN3990 SNOC CE IRQs.
+ * Upstream lx_rt.c ignores IRQF_NO_AUTOEN and only enforces disable/enable
+ * for "bhi"/"mhi" IRQs; when polling mode is active, lx_irq_raise_all()
+ * would otherwise invoke ath10k_snoc_per_engine_handler() on unclocked
+ * WCN3990 SNOC MMIO before QMI WLFW power-up (or after power-down) and
+ * stall the MSM8998 AXI/SNOC bus. */
+#define NW_SNOC_MAX_IRQS 16
+struct nw_snoc_irq_slot {
+    unsigned int irq;
+    irq_handler_t handler;
+    void *dev_id;
+    int enabled;
+    int used;
+};
+static struct nw_snoc_irq_slot g_snoc_irqs[NW_SNOC_MAX_IRQS];
+static uint32_t g_snoc_enabled_mask;
+static int g_snoc_poll_wanted;
+
+static void nw_snoc_sync_polling(void) {
+    lx_irq_polling((g_snoc_poll_wanted && g_snoc_enabled_mask != 0u) ? 1 : 0);
+}
+
+void nw_snoc_set_poll_mode(int enabled) {
+    g_snoc_poll_wanted = enabled ? 1 : 0;
+    nw_snoc_sync_polling();
+}
+
+static irqreturn_t nw_snoc_irq_trampoline(int irq, void *ctx) {
+    struct nw_snoc_irq_slot *slot = (struct nw_snoc_irq_slot *)ctx;
+    if (!slot || !slot->used || !slot->enabled || !slot->handler)
+        return IRQ_NONE;
+    return slot->handler(irq, slot->dev_id);
+}
+
+int nw_snoc_request_irq(unsigned int irq, irq_handler_t h, unsigned long fl,
+                        const char *n, void *id) {
+    int idx = -1;
+    for (int i = 0; i < NW_SNOC_MAX_IRQS; i++) {
+        if (!g_snoc_irqs[i].used) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0)
+        return -ENOSPC;
+
+    struct nw_snoc_irq_slot *slot = &g_snoc_irqs[idx];
+    slot->irq = irq;
+    slot->handler = h;
+    slot->dev_id = id;
+    slot->enabled = (fl & IRQF_NO_AUTOEN) ? 0 : 1;
+    slot->used = 1;
+
+    int r = lx_request_irq(irq, nw_snoc_irq_trampoline, 0, fl, n, slot);
+    if (r != 0) {
+        memset(slot, 0, sizeof(*slot));
+        return r;
+    }
+    if (slot->enabled)
+        g_snoc_enabled_mask |= (1u << idx);
+    else
+        g_snoc_enabled_mask &= ~(1u << idx);
+    nw_snoc_sync_polling();
+    return 0;
+}
+
+void nw_snoc_free_irq(unsigned int irq, void *id) {
+    for (int i = 0; i < NW_SNOC_MAX_IRQS; i++) {
+        struct nw_snoc_irq_slot *slot = &g_snoc_irqs[i];
+        if (slot->used && slot->irq == irq && slot->dev_id == id) {
+            slot->enabled = 0;
+            g_snoc_enabled_mask &= ~(1u << i);
+            nw_snoc_sync_polling();
+            lx_free_irq(irq, slot);
+            memset(slot, 0, sizeof(*slot));
+            return;
+        }
+    }
+    lx_free_irq(irq, id);
+}
+
+void nw_snoc_enable_irq(unsigned int irq) {
+    for (int i = 0; i < NW_SNOC_MAX_IRQS; i++) {
+        struct nw_snoc_irq_slot *slot = &g_snoc_irqs[i];
+        if (slot->used && slot->irq == irq) {
+            slot->enabled = 1;
+            g_snoc_enabled_mask |= (1u << i);
+            lx_enable_irq(irq);
+            nw_snoc_sync_polling();
+            return;
+        }
+    }
+    lx_enable_irq(irq);
+}
+
+void nw_snoc_disable_irq(unsigned int irq) {
+    for (int i = 0; i < NW_SNOC_MAX_IRQS; i++) {
+        struct nw_snoc_irq_slot *slot = &g_snoc_irqs[i];
+        if (slot->used && slot->irq == irq) {
+            slot->enabled = 0;
+            g_snoc_enabled_mask &= ~(1u << i);
+            lx_disable_irq(irq);
+            nw_snoc_sync_polling();
+            return;
+        }
+    }
+    lx_disable_irq(irq);
+}
+
 void nw_snoc_configure(const struct nw_snoc_ops *ops) {
     if (ops)
         g_snoc_ops = *ops;
@@ -105,6 +214,9 @@ void nw_snoc_stop_remove(void) {
         nw_ath10k_snoc_remove(&g_snoc_pdev);
         g_snoc_probed = 0;
     }
+    g_snoc_enabled_mask = 0;
+    memset(g_snoc_irqs, 0, sizeof(g_snoc_irqs));
+    nw_snoc_sync_polling();
 }
 
 /* Minimal ath common regulatory stubs (cfg80211 handles world regdomain) */

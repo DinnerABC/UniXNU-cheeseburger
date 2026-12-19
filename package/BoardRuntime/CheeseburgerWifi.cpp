@@ -971,6 +971,8 @@ static CbPdMapper::Server gPdMapper;
 static bool gQrtrSrvEnabled = false;
 static uint32_t gRxPktCount = 0;
 
+static uint32_t gLastWlfwMode = 0xffffffffu;
+
 static void traceWlfwQmi(const char *dir, const uint8_t *b, size_t len) {
     if (!b || len < 39 || b[0] != 1) return;
     uint32_t t = le32(b + 4), sp = le32(b + 12), psz = le32(b + 20), dp = le32(b + 28);
@@ -985,8 +987,20 @@ static void traceWlfwQmi(const char *dir, const uint8_t *b, size_t len) {
         res = uint16_t(q[10]) | (uint16_t(q[11]) << 8);
         err = uint16_t(q[12]) | (uint16_t(q[13]) << 8);
     }
+    if (dir && dir[0] == 't' && qt == 0u && mid == 0x22u && 7u + tl <= psz && tl >= 7 && q[7] == 1u) {
+        uint32_t mode = le32(q + 10);
+        gLastWlfwMode = mode;
+        if (mode == 4u) {
+            __atomic_store_n(&gWcnMmioActive, false, __ATOMIC_RELEASE);
+        }
+    }
     if (dir && dir[0] == 'r' && qt == 2u && mid == 0x22u && res == 0u) {
-        __atomic_store_n(&gWcnMmioActive, true, __ATOMIC_RELEASE);
+        if (gLastWlfwMode == 0u) {
+            __atomic_store_n(&gWcnMmioActive, true, __ATOMIC_RELEASE);
+            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-wlfw-on");
+        } else {
+            __atomic_store_n(&gWcnMmioActive, false, __ATOMIC_RELEASE);
+        }
     }
     wifiLogfImpl(6, "wlfw-%s: qt=%u mid=0x%x txn=%u len=%u res=%u err=%u", dir, qt, mid, txn, tl, res, err);
 }
@@ -1372,6 +1386,7 @@ static void wifiWorkerThread(void *, wait_result_t) {
                 ? st.mac : gBoardMac;
             gNetStarted = true;
             sheng_wifi_net_start(mac);
+            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-net-ok");
             wifiLogfImpl(6, "WifiNet started en0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
                          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         }
