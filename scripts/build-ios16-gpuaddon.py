@@ -151,14 +151,18 @@ def main() -> int:
 
     plugin_exe = bundle / "NativeAdrenoMetal16"
     nmv2_mm = NATIVEMETAL / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    mtlb_cpp = NATIVEMETAL / "cpp/air-to-nir/src/mtlb_parser.cpp"
     backend_cpp = DEVICE / "package/Userland/NativeMetalV2A540Backend.cpp"
     if not nmv2_mm.is_file():
         sys.exit(f"missing upstream NativeAdrenoMetalV2.mm at {nmv2_mm}")
+    if not mtlb_cpp.is_file():
+        sys.exit(f"missing upstream mtlb_parser.cpp at {mtlb_cpp}")
     if not backend_cpp.is_file():
         sys.exit(f"missing NativeMetalV2A540Backend.cpp at {backend_cpp}")
 
     with tempfile.TemporaryDirectory(prefix="nmv2-a540-build-") as tmp:
         nmv2_obj = Path(tmp) / "NativeAdrenoMetalV2.o"
+        mtlb_obj = Path(tmp) / "mtlb_parser.o"
         backend_obj = Path(tmp) / "NativeMetalV2A540Backend.o"
 
         subprocess.run(
@@ -186,6 +190,27 @@ def main() -> int:
                 str(nmv2_mm),
                 "-o",
                 str(nmv2_obj),
+            ],
+            check=True,
+            env=ENV,
+        )
+
+        subprocess.run(
+            [
+                "xcrun",
+                "clang++",
+                "-target",
+                "arm64-apple-ios16.0",
+                "-isysroot",
+                sdk,
+                "-std=c++17",
+                "-O2",
+                "-I",
+                str(NATIVEMETAL / "cpp/air-to-nir/include"),
+                "-c",
+                str(mtlb_cpp),
+                "-o",
+                str(mtlb_obj),
             ],
             check=True,
             env=ENV,
@@ -232,6 +257,7 @@ def main() -> int:
                 "-Wl,-U,_OBJC_CLASS_$__MTLDevice",
                 "-Wl,-U,_OBJC_METACLASS_$__MTLDevice",
                 str(nmv2_obj),
+                str(mtlb_obj),
                 str(backend_obj),
                 "-framework",
                 "Foundation",
