@@ -1049,7 +1049,7 @@ struct NmV2Device {
         }
         lastCompletedFence = std::max(lastCompletedFence, fence);
         invalidateGpuDirtyResourcesLocked();
-        if (last3dTargetTokenId != 0 && fence >= last3dTargetFence && pxSampleCount < 8u) {
+        if (last3dTargetTokenId != 0 && fence >= last3dTargetFence && pxSampleCount < 4u) {
             auto it = resources.find(last3dTargetTokenId);
             if (it != resources.end() && it->second.info.cpu_ptr && it->second.info.size_bytes >= 16ULL) {
                 const auto *words = static_cast<const uint32_t *>(it->second.info.cpu_ptr);
@@ -1211,8 +1211,8 @@ static void emitRestoreA540(Pm4Writer &w) {
     w.reg1(REG_A5XX_VPC_SO_OVERRIDE, A5XX_VPC_SO_OVERRIDE_SO_DISABLE);
     w.reg1(REG_A5XX_VPC_SO_BUF_CNTL, 0);
     w.reg1(REG_A5XX_VPC_SO_CNTL, 0);
-    w.pkt4(REG_A5XX_VPC_SO_BUFFER_BASE(0), 2); w.u64(0);
-    w.pkt4(REG_A5XX_VPC_SO_BUFFER_BASE(1), 2); w.u64(0);
+    w.pkt4(REG_A5XX_VPC_SO_BUFFER_BASE(0), 3); w.u64(0); w.u32(0);
+    w.pkt4(REG_A5XX_VPC_SO_BUFFER_BASE(1), 3); w.u64(0); w.u32(0);
     w.reg1(REG_A5XX_VPC_SO_BUFFER_OFFSET(0), 0);
     w.reg1(REG_A5XX_VPC_SO_BUFFER_OFFSET(1), 0);
     w.reg1(REG_A5XX_VPC_SO_BUFFER_OFFSET(2), 0);
@@ -1243,13 +1243,15 @@ static void emitRestoreA540(Pm4Writer &w) {
     w.reg1(REG_A5XX_GRAS_LRZ_CNTL, 0);
     w.reg1(REG_A5XX_RB_ALPHA_CONTROL, 0);
 
-    w.pkt4(REG_A5XX_TPL1_VS_TEX_COUNT, 5);
+    // fd5_emit_restore: VS..GS (4 regs at 0xe700), then FS+CS (2 regs at 0xe750).
+    w.pkt4(REG_A5XX_TPL1_VS_TEX_COUNT, 4);
     w.u32(0);
     w.u32(0);
     w.u32(0);
     w.u32(0);
+    w.pkt4(REG_A5XX_TPL1_FS_TEX_COUNT, 2);
     w.u32(0);
-    w.reg1(REG_A5XX_TPL1_CS_TEX_COUNT, 0);
+    w.u32(0);
 }
 
 static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass, NmV2Device *dev) {
@@ -1395,7 +1397,24 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
         w.reg1(REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
                A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
         w.reg1(REG_A5XX_RB_STENCIL_INFO, 0);
+        w.pkt4(REG_A5XX_RB_STENCIL_BASE, 4);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
+        w.u32(0);
     }
+    // Always clear depth flag (UBWC) and LRZ buffer bases (fd5_gmem.c emit_zs parity)
+    w.pkt4(REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE, 3);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.pkt4(REG_A5XX_GRAS_LRZ_BUFFER_BASE, 3);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.pkt4(REG_A5XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 2);
+    w.u32(0);
+    w.u32(0);
 
     // Single-sample MSAA disable (fd5_emit_msaa)
     w.reg1(REG_A5XX_TPL1_TP_RAS_MSAA_CNTL, A5XX_TPL1_TP_RAS_MSAA_CNTL_SAMPLES(MSAA_ONE));
@@ -3885,6 +3904,10 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t diagVsCl = 0, diagFsCl = 0;
     uint32_t diagVsUboOff = 0xffffu, diagFsUboOff = 0xffffu;
     uint32_t diagAttrCnt = 0, diagBlend = 0, diagWmask = 0;
+    uint32_t diagFirstGcCnt = 0;
+    uint32_t diagFirstGcTag[4] = {0, 0, 0, 0};
+    uint32_t diagFirstDrawPrim = 0, diagFirstDrawCnt = 0;
+    bool diagHasFirstDraw = false;
     uint32_t emittedIbWords = 0;
     uint32_t lastRtW = 0, lastRtH = 0;
     uint64_t lastRtTokenId = 0;
@@ -3986,6 +4009,12 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 extraUboDirty[1] = false;
             }
             for (const auto &gc : pendingConsts) {
+                if (diagFirstGcCnt < 4u) {
+                    const uint32_t stBit = (gc.stage == 0u) ? 0u : 1u;
+                    const uint32_t dw = static_cast<uint32_t>(gc.dwords.size()) & 0xffu;
+                    diagFirstGcTag[diagFirstGcCnt++] =
+                        (stBit << 15) | ((gc.dstOffVec4s & 0x7fu) << 8) | dw;
+                }
                 emitGraphicsConstA540(w, gc);
                 diagConstUploads++;
             }
@@ -4100,6 +4129,11 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 }
                 case BatchOpKind::DrawPrimitives: {
                     if (op.arg2 == 0 || !flushDrawState()) break;
+                    if (!diagHasFirstDraw) {
+                        diagHasFirstDraw = true;
+                        diagFirstDrawPrim = op.arg0;
+                        diagFirstDrawCnt = op.arg2;
+                    }
                     w.reg1(REG_A5XX_VFD_INDEX_OFFSET, op.arg1);
                     w.reg1(REG_A5XX_VFD_INSTANCE_START_OFFSET, op.arg4);
                     w.reg1(REG_A5XX_PC_RESTART_INDEX, 0xffffffffu);
@@ -4120,9 +4154,22 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     auto idxIt = dev->resources.find(op.srcId);
                     if (idxIt == dev->resources.end() || !idxIt->second.gpuMapped ||
                         !idxIt->second.info.gpu_va) break;
+                    if (!diagHasFirstDraw) {
+                        diagHasFirstDraw = true;
+                        diagFirstDrawPrim = op.arg0 | 0x10u;
+                        diagFirstDrawCnt = op.arg2;
+                    }
 
                     const bool isU32 = (op.arg1 == NM_INDEX_TYPE_UINT32);
                     const uint64_t idxVa = idxIt->second.info.gpu_va + op.srcOffset;
+                    const uint32_t idxBytes = isU32 ? 4u : 2u;
+                    const uint32_t availIdx =
+                        (idxIt->second.info.size_bytes > op.srcOffset)
+                            ? static_cast<uint32_t>(std::min<uint64_t>(
+                                  (idxIt->second.info.size_bytes - op.srcOffset) / idxBytes,
+                                  0xffffffffULL))
+                            : op.arg2;
+                    const uint32_t maxIndices = std::max<uint32_t>(availIdx, op.arg2);
                     const uint32_t restartVal =
                         (op.arg5 & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX)
                             ? op.arg6
@@ -4143,7 +4190,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     w.u32(CP_DRAW_INDX_OFFSET_2_NUM_INDICES(op.arg2));
                     w.u32(0); // INDX_BASE
                     w.u64(idxVa);
-                    w.u32(op.arg2); // MAX_INDICES (index count per Mesa fd5_draw.h)
+                    w.u32(maxIndices);
                     if (!w.overflow) {
                         emitted3dDraws++;
                         emittedIdxDraws++;
@@ -4171,6 +4218,18 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
     uint64_t fence = 0;
     if (emittedIbWords > 0) {
+        // R16 Sentinel Probe: stamp RT0 p0 and pm with 0x11223344 before the very first 3D IB
+        // so NMV2 PX immediately proves whether the GPU overwrote RT0 (with 0) or wrote 0 pixels.
+        if (dev->draw3dSubmitCount == 0 && lastRtTokenId != 0) {
+            auto rtIt = dev->resources.find(lastRtTokenId);
+            if (rtIt != dev->resources.end() && rtIt->second.info.cpu_ptr &&
+                rtIt->second.info.size_bytes >= 16ULL) {
+                auto *words = static_cast<uint32_t *>(rtIt->second.info.cpu_ptr);
+                const size_t nWords = static_cast<size_t>(rtIt->second.info.size_bytes / 4ULL);
+                words[0] = 0x11223344u;
+                words[nWords / 2] = 0x11223344u;
+            }
+        }
         dev->flushAllGpuMappedResourcesLocked();
         if (!dev->submitIbWordsLocked(emittedIbWords, fence)) {
             return NM_V2_ERR_BACKEND;
@@ -4180,18 +4239,36 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
             dev->last3dTargetFence = fence;
         }
         dev->draw3dSubmitCount++;
-        if (dev->draw3dSubmitCount <= 8 || (dev->draw3dSubmitCount & 255ULL) == 0) {
+        if (dev->draw3dSubmitCount <= 4 || (dev->draw3dSubmitCount & 255ULL) == 0) {
             dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u u=%u/%u c=%u",
                                static_cast<unsigned long long>(fence),
                                emittedIbWords, emitted3dDraws, emittedIdxDraws,
                                diagTexCount, diagSampCount, diagVsUboCount, diagFsUboCount,
                                diagConstUploads);
         }
-        if (dev->draw3dSubmitCount <= 3) {
+        if (dev->draw3dSubmitCount <= 2) {
             dev->sendTelemetry(4, "NMV2 DIAG f=%llu rt=%ux%u cl=%u/%u ubo=%x/%x at=%u bl=%u wm=%x",
                                static_cast<unsigned long long>(fence),
                                lastRtW, lastRtH, diagVsCl, diagFsCl,
                                diagVsUboOff, diagFsUboOff, diagAttrCnt, diagBlend, diagWmask);
+        }
+        if (dev->draw3dSubmitCount == 1) {
+            const auto &pd = batch->pipelines.empty() ? RecordedPipeline{} : batch->pipelines.back();
+            const uint32_t vo0 = pd.hasLinkageExt ? pd.linkageExt.vs_out_reg[0] : pd.desc.vs_out_reg[0];
+            const uint32_t vd0 = pd.hasLinkageExt ? pd.linkageExt.vs_vpc_dst[0] : pd.desc.vs_vpc_dst[0];
+            const uint32_t fo0 = (pd.hasMrtExt && pd.mrtExt.mrt_count > 0)
+                                     ? pd.mrtExt.mrts[0].ps_output_regid
+                                     : pd.desc.ps_output_regid;
+            const uint32_t ij0 = pd.hasLinkageExt ? pd.linkageExt.fs_ij_regid[0]
+                                                  : pd.desc.ps_ij_persp_pixel_regid;
+            dev->sendTelemetry(4, "NMV2 P1 vo=%08x vd=%08x vc=%u/%u/%u fo=%x ij=%x il=%u/%u",
+                               vo0, vd0, pd.desc.vs_out_count, pd.desc.vpc_stride,
+                               pd.desc.num_nonpos_var, fo0 & 0xffu, ij0 & 0xffu,
+                               pd.desc.vs_instrlen, pd.desc.fs_instrlen);
+            dev->sendTelemetry(4, "NMV2 P2 gc=%x,%x,%x,%x cu=%u pr=%x ic=%u",
+                               diagFirstGcTag[0], diagFirstGcTag[1],
+                               diagFirstGcTag[2], diagFirstGcTag[3],
+                               pd.desc.cull_mode, diagFirstDrawPrim, diagFirstDrawCnt);
         }
     } else {
         if (!dev->submitHwNopFenceLocked(fence)) {
@@ -4203,7 +4280,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     dev->telemetry.sysmem_pass_count += batch->renderPasses;
     dev->telemetry.last_submit_ns = nowUptimeNs();
 
-    if (dev->telemetry.submit_count <= 5 || (dev->telemetry.submit_count & 255ULL) == 0) {
+    if (dev->telemetry.submit_count <= 2 || (dev->telemetry.submit_count & 255ULL) == 0) {
         dev->sendTelemetry(3, "NMV2 SUB f=%llu c=%llu b=%u r=%u d=%u e=%u",
                            static_cast<unsigned long long>(fence),
                            static_cast<unsigned long long>(dev->telemetry.submit_count),
@@ -4385,7 +4462,14 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
     std::memset(out_dwords, 0, 64);
 
     const bool mipLinear = (params->mip_filter == NM_A740_MIP_LINEAR);
-    const float maxLod = (params->mip_filter == NM_A740_MIP_NONE) ? 0.0f : params->lod_max_clamp;
+    // fd5_texture.c:96: when mip filtering is NONE, clamp min/max LOD to 0.125f (not 0.0f)
+    // so A5xx HW can still distinguish minification vs magnification on level 0.
+    const float minLod = (params->mip_filter == NM_A740_MIP_NONE)
+                             ? std::min<float>(params->lod_min_clamp, 0.125f)
+                             : params->lod_min_clamp;
+    const float maxLod = (params->mip_filter == NM_A740_MIP_NONE)
+                             ? std::min<float>(params->lod_max_clamp, 0.125f)
+                             : params->lod_max_clamp;
     const uint32_t bcolIdx = std::min<uint32_t>(params->border_color, 2u);
 
     out_dwords[0] = A5XX_TEX_SAMP_0_XY_MAG(mapTexFilter(params->mag_filter)) |
@@ -4395,7 +4479,7 @@ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *para
                     A5XX_TEX_SAMP_0_WRAP_T(mapTexClamp(params->addr_t)) |
                     A5XX_TEX_SAMP_0_WRAP_R(mapTexClamp(params->addr_r)) |
                     A5XX_TEX_SAMP_0_ANISO(A5XX_TEX_ANISO_1);
-    out_dwords[1] = A5XX_TEX_SAMP_1_MIN_LOD(params->lod_min_clamp) |
+    out_dwords[1] = A5XX_TEX_SAMP_1_MIN_LOD(minLod) |
                     A5XX_TEX_SAMP_1_MAX_LOD(maxLod) |
                     cond(params->unnormalized_coords != 0, A5XX_TEX_SAMP_1_UNNORM_COORDS) |
                     cond(params->compare_enable != 0,
