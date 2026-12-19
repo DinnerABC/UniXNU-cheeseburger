@@ -189,6 +189,25 @@ static inline int p21_scale_geometry(const unsigned char *request,uint32_t dw,ui
     return dw && dh && dw<=16384 && dh<=16384 && !s[0] && !s[1] && !d[0] && !d[1] &&
         d[2]==dw && d[3]==dh && s[2]>=dw && s[3]>=dh && s[2]<=16384 && s[3]<=16384;
 }
+static inline int native_legacy_copy_pixels_cached(void *destination,
+    uint64_t destinationBytes, uint64_t destinationStride, const void *source,
+    uint64_t sourceBytes, uint64_t sourceStride, uint32_t width, uint32_t height) {
+    if (!native_legacy_copy_layout(destination,destinationBytes,destinationStride,
+        source,sourceBytes,sourceStride,width,height)) return 0;
+    const uint64_t rowBytes=(uint64_t)width*4;
+    if (sourceStride==destinationStride && destinationStride==rowBytes) {
+        __builtin_memcpy(destination,source,(__SIZE_TYPE__)(rowBytes*height));
+        return 1;
+    }
+    unsigned char *dst=(unsigned char *)destination;
+    const unsigned char *src=(const unsigned char *)source;
+    for (uint32_t row=0;row<height;++row) {
+        __builtin_memcpy(dst+(uint64_t)row*destinationStride,
+                         src+(uint64_t)row*sourceStride,(__SIZE_TYPE__)rowBytes);
+    }
+    return 1;
+}
+
 static inline int p21_scale_pixels(volatile void *dst,uint64_t dstBytes,uint64_t dstStride,
     const void *src,uint64_t srcBytes,uint64_t srcStride,uint32_t sw,uint32_t sh,
     uint32_t dw,uint32_t dh,unsigned char *row,uint64_t rowBytes) {
@@ -197,7 +216,7 @@ static inline int p21_scale_pixels(volatile void *dst,uint64_t dstBytes,uint64_t
        !native_legacy_surface_bounds(dw,dh,dstStride,dstBytes,dstBytes) ||
        (uintptr_t)src>UINTPTR_MAX-srcBytes || (uintptr_t)dst>UINTPTR_MAX-dstBytes) return 0;
     // Precompute the horizontal sample LUT once per frame inside caller's row buffer
-    // (dw * 4 bytes) and write 32-bit pixels directly into the cacheable scanout buffer.
+    // (dw * 4 bytes) and write packed 64-bit pixel pairs into the cacheable scanout buffer.
     uint32_t *xLut=(uint32_t *)row;
     const uint32_t dx=(uint32_t)(((uint64_t)sw<<16)/dw),dy=(uint32_t)(((uint64_t)sh<<16)/dh);
     uint32_t x=dx>>1;
@@ -205,20 +224,38 @@ static inline int p21_scale_pixels(volatile void *dst,uint64_t dstBytes,uint64_t
     uint32_t y=dy>>1;
     const unsigned char *sBase=(const unsigned char *)src;
     unsigned char *dBase=(unsigned char *)(uintptr_t)dst;
+    const int wide=!((uintptr_t)dst&7) && !(dstStride&7);
     const uint32_t dw8=dw&~7U;
     for(uint32_t iy=0;iy<dh;++iy,y+=dy) {
         const uint32_t *sr=(const uint32_t *)(sBase+(uint64_t)(y>>16)*srcStride);
+        if(iy+1<dh) {
+            const unsigned char *nextRow=sBase+(uint64_t)((y+dy)>>16)*srcStride;
+            __builtin_prefetch(nextRow,0,1);
+            __builtin_prefetch(nextRow+256,0,1);
+        }
         uint32_t *dr=(uint32_t *)(dBase+(uint64_t)iy*dstStride);
         uint32_t j=0;
-        for(;j<dw8;j+=8) {
-            dr[j+0]=sr[xLut[j+0]];
-            dr[j+1]=sr[xLut[j+1]];
-            dr[j+2]=sr[xLut[j+2]];
-            dr[j+3]=sr[xLut[j+3]];
-            dr[j+4]=sr[xLut[j+4]];
-            dr[j+5]=sr[xLut[j+5]];
-            dr[j+6]=sr[xLut[j+6]];
-            dr[j+7]=sr[xLut[j+7]];
+        if(wide) {
+            uint64_t *dr64=(uint64_t *)dr;
+            for(;j<dw8;j+=8) {
+                const uint32_t k0=xLut[j+0],k1=xLut[j+1],k2=xLut[j+2],k3=xLut[j+3];
+                const uint32_t k4=xLut[j+4],k5=xLut[j+5],k6=xLut[j+6],k7=xLut[j+7];
+                dr64[(j>>1)+0]=(uint64_t)sr[k0]|((uint64_t)sr[k1]<<32);
+                dr64[(j>>1)+1]=(uint64_t)sr[k2]|((uint64_t)sr[k3]<<32);
+                dr64[(j>>1)+2]=(uint64_t)sr[k4]|((uint64_t)sr[k5]<<32);
+                dr64[(j>>1)+3]=(uint64_t)sr[k6]|((uint64_t)sr[k7]<<32);
+            }
+        } else {
+            for(;j<dw8;j+=8) {
+                dr[j+0]=sr[xLut[j+0]];
+                dr[j+1]=sr[xLut[j+1]];
+                dr[j+2]=sr[xLut[j+2]];
+                dr[j+3]=sr[xLut[j+3]];
+                dr[j+4]=sr[xLut[j+4]];
+                dr[j+5]=sr[xLut[j+5]];
+                dr[j+6]=sr[xLut[j+6]];
+                dr[j+7]=sr[xLut[j+7]];
+            }
         }
         for(;j<dw;++j) dr[j]=sr[xLut[j]];
     }
