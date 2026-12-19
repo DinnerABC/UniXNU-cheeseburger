@@ -1292,9 +1292,9 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
                     std::min<uint64_t>(static_cast<uint64_t>(dstride) * height, 0xffffffffULL));
                 w.pkt4(REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
                 w.u32(A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
+                w.u64(drec.info.gpu_va);
                 w.u32(A5XX_RB_DEPTH_BUFFER_PITCH(dstride));
                 w.u32(A5XX_RB_DEPTH_BUFFER_ARRAY_PITCH(darray));
-                w.u64(drec.info.gpu_va);
                 w.reg1(REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO,
                        A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
                 w.reg1(REG_A5XX_RB_STENCIL_INFO, 0);
@@ -1345,11 +1345,15 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
     const uint64_t fsVa = fsIt->second.info.gpu_va + d.fs_offset;
 
     // Stage instruction/constant partitioning (fd5_program.c: setup_stages, units of 4 * vec4).
-    // Ensure constlen covers the non-bindless UBO pointer table (up to 32 UBOs = 16 vec4s).
-    const uint32_t vsUboOff = pipe.hasExt2 ? pipe.ext2.reserved0 : 0u;
-    const uint32_t fsUboOff = pipe.hasExt2 ? pipe.ext2.reserved1 : 0u;
-    const uint32_t vsMinVec4 = std::max<uint32_t>(d.vs_constlen_vec4s, vsUboOff + 16u);
-    const uint32_t fsMinVec4 = std::max<uint32_t>(d.fs_constlen_vec4s, fsUboOff + 16u);
+    // Ensure constlen covers the non-bindless UBO pointer table only when allocated (uboOff != 0xffffffff).
+    const uint32_t vsUboOff = pipe.hasExt2 ? pipe.ext2.reserved0 : 0xffffffffu;
+    const uint32_t fsUboOff = pipe.hasExt2 ? pipe.ext2.reserved1 : 0xffffffffu;
+    const uint32_t vsMinVec4 = (vsUboOff != 0xffffffffu)
+                                   ? std::max<uint32_t>(d.vs_constlen_vec4s, vsUboOff + 16u)
+                                   : d.vs_constlen_vec4s;
+    const uint32_t fsMinVec4 = (fsUboOff != 0xffffffffu)
+                                   ? std::max<uint32_t>(d.fs_constlen_vec4s, fsUboOff + 16u)
+                                   : d.fs_constlen_vec4s;
     uint32_t vsConstLen = static_cast<uint32_t>(alignUp(std::max<uint32_t>(vsMinVec4, 4u), 4u) / 4u);
     uint32_t fsConstLen = static_cast<uint32_t>(alignUp(std::max<uint32_t>(fsMinVec4, 4u), 4u) / 4u);
     if (vsConstLen + fsConstLen > 128u) {
@@ -1976,6 +1980,7 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
     auto emitStageUbos = [&](enum a4xx_state_block sb, uint32_t dstOffVec4,
                              const uint64_t *extraVas, const bool *extraValid,
                              uint32_t *outCnt) {
+        if (dstOffVec4 == 0xffffffffu) return;
         uint64_t merged[32];
         std::memcpy(merged, baseUbos, sizeof(merged));
         int32_t maxUbo = baseMaxUbo;
@@ -3772,6 +3777,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t diagSampCount = 0;
     uint32_t diagVsUboCount = 0;
     uint32_t diagFsUboCount = 0;
+    uint32_t diagConstUploads = 0;
     uint32_t emittedIbWords = 0;
     uint32_t lastRtW = 0, lastRtH = 0;
     uint64_t lastRtTokenId = 0;
@@ -3818,10 +3824,11 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 }
                 pipelineDirty = false;
                 pipeChanged = true;
-                // Re-emit default viewport/ds/blend if not explicitly set
+                // Re-emit default viewport/ds/blend and vertex bindings (emitPipelineA540 resets VFD_CONTROL_0)
                 viewportDirty = true;
                 dsDirty = true;
                 blendColorDirty = true;
+                if (curVertex.attrCount > 0) vertexDirty = true;
             }
             if (viewportDirty) {
                 emitViewportScissorA540(w, curViewport, curPass.render_width, curPass.render_height);
@@ -3851,8 +3858,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
             }
             pendingUbos.clear();
 
-            const uint32_t vsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved0 : 0u;
-            const uint32_t fsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved1 : 0u;
+            const uint32_t vsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved0 : 0xffffffffu;
+            const uint32_t fsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved1 : 0xffffffffu;
             const bool needVs = bindlessDirty[0] || extraUboDirty[0] || (pipeChanged && curBindless[0].poolId != 0);
             const bool needFs = bindlessDirty[1] || extraUboDirty[1] ||
                                 (pipeChanged && (curBindless[1].poolId != 0 || curBindless[0].poolId != 0));
@@ -3873,6 +3880,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
             }
             for (const auto &gc : pendingConsts) {
                 emitGraphicsConstA540(w, gc);
+                diagConstUploads++;
             }
             pendingConsts.clear();
             return !w.overflow;
@@ -4007,9 +4015,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         !idxIt->second.info.gpu_va) break;
 
                     const bool isU32 = (op.arg1 == NM_INDEX_TYPE_UINT32);
-                    const uint32_t idxBytes = isU32 ? 4u : 2u;
                     const uint64_t idxVa = idxIt->second.info.gpu_va + op.srcOffset;
-                    const uint32_t idxBufBytes = op.arg2 * idxBytes;
                     const uint32_t restartVal =
                         (op.arg5 & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX)
                             ? op.arg6
@@ -4030,7 +4036,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     w.u32(CP_DRAW_INDX_OFFSET_2_NUM_INDICES(op.arg2));
                     w.u32(0); // INDX_BASE
                     w.u64(idxVa);
-                    w.u32(idxBufBytes);
+                    w.u32(op.arg2); // MAX_INDICES (index count per Mesa fd5_draw.h)
                     if (!w.overflow) {
                         emitted3dDraws++;
                         emittedIdxDraws++;
@@ -4061,10 +4067,11 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
         }
         dev->draw3dSubmitCount++;
         if (dev->draw3dSubmitCount <= 8 || (dev->draw3dSubmitCount & 255ULL) == 0) {
-            dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u u=%u/%u",
+            dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u u=%u/%u c=%u",
                                static_cast<unsigned long long>(fence),
                                emittedIbWords, emitted3dDraws, emittedIdxDraws,
-                               diagTexCount, diagSampCount, diagVsUboCount, diagFsUboCount);
+                               diagTexCount, diagSampCount, diagVsUboCount, diagFsUboCount,
+                               diagConstUploads);
         }
     } else {
         if (!dev->submitHwNopFenceLocked(fence)) {
