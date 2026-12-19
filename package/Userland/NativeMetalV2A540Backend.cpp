@@ -172,6 +172,15 @@ struct Pm4Writer {
         pkt7(CP_WAIT_FOR_IDLE, 0);
     }
 
+    void waitRegMem(uint64_t addr, uint32_t ref) {
+        pkt7(CP_WAIT_REG_MEM, 6);
+        u32(0x13u); // POLL_MEMORY | WRITE_EQ (matches CheeseburgerGpuBlit540::flushWait)
+        u64(addr);
+        u32(ref);
+        u32(0xffffffffu);
+        u32(16u);
+    }
+
     void eventWrite(enum vgt_event_type evt, bool ts = false, uint64_t addr = 0, uint32_t data = 0) {
         if (ts) {
             pkt7(CP_EVENT_WRITE, 4);
@@ -672,6 +681,7 @@ struct NmV2Device {
     uint64_t last3dTargetTokenId = 0;
     uint64_t last3dTargetFence = 0;
     uint32_t pxSampleCount = 0;
+    uint32_t eventFlushSeq = 0;
 
     NmV2TelemetrySnapshot telemetry{};
     uint64_t retiredCount = 0;
@@ -1053,8 +1063,13 @@ struct NmV2Device {
                 }
                 const uint32_t p0 = words[0];
                 const uint32_t pm = words[nWords / 2];
-                sendTelemetry(5, "NMV2 PX f=%llu nz=%u rgb=%u p0=%08x pm=%08x",
-                              static_cast<unsigned long long>(fence), nz, rgbNz, p0, pm);
+                uint32_t evVal = 0;
+                if (eventBo.cpuPtr) {
+                    sys_dcache_flush(eventBo.cpuPtr, 64);
+                    evVal = *static_cast<const uint32_t *>(eventBo.cpuPtr);
+                }
+                sendTelemetry(5, "NMV2 PX f=%llu ev=%u nz=%u rgb=%u p0=%08x pm=%08x",
+                              static_cast<unsigned long long>(fence), evVal, nz, rgbNz, p0, pm);
                 pxSampleCount++;
             }
             last3dTargetTokenId = 0;
@@ -1118,12 +1133,16 @@ struct NmV2CommandBatch {
 namespace {
 
 static void emitRestoreA540(Pm4Writer &w) {
-    // 1. Enter BYPASS mode and invalidate UCHE
+    // 1. Wait idle, enter BYPASS mode, and invalidate UCHE
+    w.waitForIdle();
     w.pkt7(CP_SET_RENDER_MODE, 5);
     w.u32(CP_SET_RENDER_MODE_0_MODE(BYPASS));
     w.u32(0);
     w.u32(0);
     w.u32(0);
+    w.u32(0);
+
+    w.pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, 1);
     w.u32(0);
 
     w.pkt4(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN, 5);
@@ -1134,7 +1153,19 @@ static void emitRestoreA540(Pm4Writer &w) {
     w.u32(0x12);
     w.waitForIdle();
 
-    // 2. Core Adreno 540 static restore registers (fd5_emit_restore, gpu_id == 540)
+    // 2. Reassert non-protected 64-bit addressing mode across all 3D blocks
+    // (GPMU inter-frame power collapse resets non-context *_ADDR_MODE_CNTL to 32-bit;
+    // never write protected CP_ADDR_MODE_CNTL 0x0860 or UCHE_ADDR_MODE_CNTL 0x0e80 here.)
+    w.reg1(REG_A5XX_GRAS_ADDR_MODE_CNTL, 1);
+    w.reg1(REG_A5XX_RB_ADDR_MODE_CNTL, 1);
+    w.reg1(REG_A5XX_PC_ADDR_MODE_CNTL, 1);
+    w.reg1(REG_A5XX_HLSQ_ADDR_MODE_CNTL, 1);
+    w.reg1(REG_A5XX_VFD_ADDR_MODE_CNTL, 1);
+    w.reg1(REG_A5XX_VPC_ADDR_MODE_CNTL, 1);
+    w.reg1(REG_A5XX_SP_ADDR_MODE_CNTL, 1);
+    w.reg1(REG_A5XX_TPL1_ADDR_MODE_CNTL, 1);
+
+    // 3. Core Adreno 540 static restore registers (fd5_emit_restore, gpu_id == 540)
     w.reg1(REG_A5XX_HLSQ_UPDATE_CNTL, 0xfffff);
     w.reg1(REG_A5XX_PC_RESTART_INDEX, 0xffffffffu);
     w.reg1(REG_A5XX_PC_RASTER_CNTL, 0x12);
@@ -1142,6 +1173,14 @@ static void emitRestoreA540(Pm4Writer &w) {
     w.pkt4(REG_A5XX_GRAS_SU_POINT_MINMAX, 2);
     w.u32(A5XX_GRAS_SU_POINT_MINMAX_MIN(1.0f) | A5XX_GRAS_SU_POINT_MINMAX_MAX(4092.0f));
     w.u32(A5XX_GRAS_SU_POINT_SIZE(0.5f));
+    w.reg1(REG_A5XX_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0);
+    w.reg1(REG_A5XX_GRAS_SC_SCREEN_SCISSOR_CNTL, 0);
+
+    w.reg1(REG_A5XX_SP_VS_CONFIG_MAX_CONST, 0);
+    w.reg1(REG_A5XX_SP_FS_CONFIG_MAX_CONST, 0);
+    w.pkt4(REG_A5XX_UNKNOWN_E292, 2);
+    w.u32(0);
+    w.u32(0);
 
     w.reg1(REG_A5XX_RB_MODE_CNTL, 0x44);
     w.reg1(REG_A5XX_RB_DBG_ECO_CNTL, 0x100000);
@@ -1150,6 +1189,7 @@ static void emitRestoreA540(Pm4Writer &w) {
     w.reg1(REG_A5XX_SP_MODE_CNTL, 0x1e);
     w.reg1(REG_A5XX_SP_DBG_ECO_CNTL, 0x800);
     w.reg1(REG_A5XX_HLSQ_DBG_ECO_CNTL, 0x0);
+    w.reg1(REG_A5XX_VPC_DBG_ECO_CNTL, 0x800400);
     w.reg1(REG_A5XX_VPC_DBG_ECO_CNTL, 0x400);
     w.reg1(REG_A5XX_TPL1_MODE_CNTL, 0x544);
 
@@ -1170,6 +1210,35 @@ static void emitRestoreA540(Pm4Writer &w) {
     w.reg1(REG_A5XX_VPC_FS_PRIMITIVEID_CNTL, 0xff);
     w.reg1(REG_A5XX_VPC_SO_OVERRIDE, A5XX_VPC_SO_OVERRIDE_SO_DISABLE);
     w.reg1(REG_A5XX_VPC_SO_BUF_CNTL, 0);
+    w.reg1(REG_A5XX_VPC_SO_CNTL, 0);
+    w.pkt4(REG_A5XX_VPC_SO_BUFFER_BASE(0), 2); w.u64(0);
+    w.pkt4(REG_A5XX_VPC_SO_BUFFER_BASE(1), 2); w.u64(0);
+    w.reg1(REG_A5XX_VPC_SO_BUFFER_OFFSET(0), 0);
+    w.reg1(REG_A5XX_VPC_SO_BUFFER_OFFSET(1), 0);
+    w.reg1(REG_A5XX_VPC_SO_BUFFER_OFFSET(2), 0);
+    w.reg1(REG_A5XX_VPC_SO_BUFFER_OFFSET(3), 0);
+    w.pkt4(REG_A5XX_VPC_SO_FLUSH_BASE(0), 2); w.u64(0);
+
+    w.reg1(REG_A5XX_PC_GS_PARAM, 0);
+    w.reg1(REG_A5XX_PC_HS_PARAM, 0);
+    w.reg1(REG_A5XX_TPL1_TP_FS_ROTATION_CNTL, 0);
+    w.reg1(REG_A5XX_UNKNOWN_E004, 0);
+    w.reg1(REG_A5XX_GRAS_SU_LAYERED, 0);
+    w.reg1(REG_A5XX_PC_GS_LAYERED, 0);
+    w.reg1(REG_A5XX_UNKNOWN_E5AB, 0);
+    w.reg1(REG_A5XX_UNKNOWN_E5C2, 0);
+    w.reg1(REG_A5XX_UNKNOWN_E5DB, 0);
+    w.reg1(REG_A5XX_SP_HS_CTRL_REG0, 0);
+    w.reg1(REG_A5XX_SP_DS_CTRL_REG0, 0);
+    w.reg1(REG_A5XX_SP_GS_CTRL_REG0, 0);
+
+    w.pkt4(REG_A5XX_UNKNOWN_E7C0, 3); w.u32(0); w.u32(0); w.u32(0);
+    w.pkt4(REG_A5XX_UNKNOWN_E7C5, 3); w.u32(0); w.u32(0); w.u32(0);
+    w.pkt4(REG_A5XX_UNKNOWN_E7CA, 3); w.u32(0); w.u32(0); w.u32(0);
+    w.pkt4(REG_A5XX_UNKNOWN_E7CF, 3); w.u32(0); w.u32(0); w.u32(0);
+    w.pkt4(REG_A5XX_UNKNOWN_E7D4, 3); w.u32(0); w.u32(0); w.u32(0);
+    w.pkt4(REG_A5XX_UNKNOWN_E7D9, 3); w.u32(0); w.u32(0); w.u32(0);
+
     w.reg1(REG_A5XX_RB_CLEAR_CNTL, 0);
     w.reg1(REG_A5XX_GRAS_LRZ_CNTL, 0);
     w.reg1(REG_A5XX_RB_ALPHA_CONTROL, 0);
@@ -1210,12 +1279,18 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
     w.u32(0);
 
     w.eventWrite(PC_CCU_INVALIDATE_COLOR);
+    w.eventWrite(PC_CCU_INVALIDATE_DEPTH);
     w.pkt4(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN, 5);
     w.u32(0);
     w.u32(0);
     w.u32(0);
     w.u32(0);
     w.u32(0x12);
+
+    // fd5_emit_lrz_flush
+    w.reg1(REG_A5XX_GRAS_LRZ_CNTL, A5XX_GRAS_LRZ_CNTL_ENABLE);
+    w.eventWrite(LRZ_FLUSH_INVALIDATE);
+    w.reg1(REG_A5XX_GRAS_LRZ_CNTL, 0);
 
     w.reg1(REG_A5XX_PC_POWER_CNTL, 3);
     w.reg1(REG_A5XX_VFD_POWER_CNTL, 3);
@@ -1234,15 +1309,16 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
     w.u32(A5XX_RB_RESOLVE_CNTL_2_X(width - 1) | A5XX_RB_RESOLVE_CNTL_2_Y(height - 1));
 
     w.reg1(REG_A5XX_RB_WINDOW_OFFSET, A5XX_RB_WINDOW_OFFSET_X(0) | A5XX_RB_WINDOW_OFFSET_Y(0));
-    w.reg1(REG_A5XX_VPC_SO_OVERRIDE, A5XX_VPC_SO_OVERRIDE_SO_DISABLE);
+    w.reg1(REG_A5XX_VPC_SO_OVERRIDE, 0);
 
     w.pkt7(CP_SET_VISIBILITY_OVERRIDE, 1);
     w.u32(1);
 
-    // Emit MRT buffers (TILE5_LINEAR direct-to-sysmem)
-    for (uint32_t i = 0; i < colorCount; ++i) {
-        const auto &att = pass.colors[i];
-        auto it = att.token_id ? dev->resources.find(att.token_id) : dev->resources.end();
+    // Emit all 8 MRT buffers (TILE5_LINEAR direct-to-sysmem), clearing unused slots 0..7
+    for (uint32_t i = 0; i < 8u; ++i) {
+        auto it = (i < colorCount && pass.colors[i].token_id)
+                      ? dev->resources.find(pass.colors[i].token_id)
+                      : dev->resources.end();
         if (it == dev->resources.end() || !it->second.gpuMapped || !it->second.info.gpu_va) {
             w.pkt4(REG_A5XX_RB_MRT_BUF_INFO(i), 5);
             w.u32(0);
@@ -1402,8 +1478,8 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
     w.reg1(REG_A5XX_HLSQ_CS_CONFIG, 0);
 
     w.pkt4(REG_A5XX_HLSQ_VS_CNTL, 5);
-    w.u32(A5XX_HLSQ_VS_CNTL_INSTRLEN(vsInstrLen) | A5XX_HLSQ_VS_CNTL_SSBO_ENABLE);
-    w.u32(A5XX_HLSQ_FS_CNTL_INSTRLEN(fsInstrLen) | A5XX_HLSQ_FS_CNTL_SSBO_ENABLE);
+    w.u32(A5XX_HLSQ_VS_CNTL_INSTRLEN(vsInstrLen));
+    w.u32(A5XX_HLSQ_FS_CNTL_INSTRLEN(fsInstrLen));
     w.u32(0);
     w.u32(0);
     w.u32(0);
@@ -1436,12 +1512,11 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
     w.pkt4(REG_A5XX_HLSQ_CS_CONSTLEN, 2);
     w.u32(0); w.u32(0);
 
-    // 2. SP_VS_CTRL_REG0
+    // 2. SP_VS_CTRL_REG0 (fd5_program.c: no THREADSIZE bit on VS)
     w.reg1(REG_A5XX_SP_VS_CTRL_REG0,
            A5XX_SP_VS_CTRL_REG0_HALFREGFOOTPRINT(d.vs_half_regs) |
            A5XX_SP_VS_CTRL_REG0_FULLREGFOOTPRINT(d.vs_full_regs) |
            cond(vsInstrLen != 0, A5XX_SP_VS_CTRL_REG0_BUFFER) |
-           A5XX_SP_VS_CTRL_REG0_THREADSIZE(TWO_QUADS) |
            A5XX_SP_VS_CTRL_REG0_BRANCHSTACK(d.vs_branchstack) |
            0x2u);
 
@@ -1684,7 +1759,13 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
         1u, std::min<uint32_t>(pass.color_count ? pass.color_count : 1u, 8u));
     uint32_t renderComps = 0;
     uint32_t blendEnableMask = 0;
-    for (uint32_t i = 0; i < mrtCount; ++i) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+        if (i >= mrtCount) {
+            w.pkt4(REG_A5XX_RB_MRT_CONTROL(i), 2);
+            w.u32(0);
+            w.u32(0);
+            continue;
+        }
         uint32_t wmask = d.color_write_mask & 0xfu;
         bool blendEn = d.blend_enable != 0;
         uint32_t srcRgb = d.src_rgb_factor, dstRgb = d.dst_rgb_factor, opRgb = d.rgb_blend_op;
@@ -1730,7 +1811,12 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
            cond(d.cull_mode == NM_CULL_FRONT, A5XX_GRAS_SU_CNTL_CULL_FRONT) |
            cond(d.cull_mode == NM_CULL_BACK, A5XX_GRAS_SU_CNTL_CULL_BACK) |
            cond(d.front_facing_cw != 0, A5XX_GRAS_SU_CNTL_FRONT_CW) |
+           A5XX_GRAS_SU_CNTL_LINE_MODE(BRESENHAM) |
            A5XX_GRAS_SU_CNTL_LINEHALFWIDTH(0.5f));
+    w.pkt4(REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
     w.reg1(REG_A5XX_GRAS_CL_CNTL, A5XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z);
     w.reg1(REG_A5XX_PC_RASTER_CNTL,
            A5XX_PC_RASTER_CNTL_POLYMODE_FRONT_PTYPE(pipe.fillMode ? PC_DRAW_LINES : PC_DRAW_TRIANGLES) |
@@ -2072,10 +2158,14 @@ static void emitPassEndA540(Pm4Writer &w, NmV2Device *dev) {
     w.pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, 1);
     w.u32(0);
 
+    w.waitForIdle();
     w.eventWrite(LRZ_FLUSH_INVALIDATE);
     if (dev->eventBo.iova) {
-        w.eventWrite(PC_CCU_FLUSH_COLOR_TS, true, dev->eventBo.iova, 1u);
-        w.eventWrite(PC_CCU_FLUSH_DEPTH_TS, true, dev->eventBo.iova + 16ULL, 1u);
+        const uint32_t seq = ++dev->eventFlushSeq;
+        w.eventWrite(PC_CCU_FLUSH_COLOR_TS, true, dev->eventBo.iova, seq);
+        w.eventWrite(PC_CCU_FLUSH_DEPTH_TS, true, dev->eventBo.iova + 16ULL, seq);
+        w.waitRegMem(dev->eventBo.iova, seq);
+        w.waitRegMem(dev->eventBo.iova + 16ULL, seq);
     } else {
         w.eventWrite(PC_CCU_FLUSH_COLOR_TS);
         w.eventWrite(PC_CCU_FLUSH_DEPTH_TS);
@@ -3896,147 +3986,11 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 extraUboDirty[1] = false;
             }
             for (const auto &gc : pendingConsts) {
-                if (dev->draw3dSubmitCount == 0 && diagConstUploads < 4u) {
-                    const uint32_t d0 = gc.dwords.size() > 0 ? gc.dwords[0] : 0u;
-                    const uint32_t d1 = gc.dwords.size() > 1 ? gc.dwords[1] : 0u;
-                    const uint32_t d2 = gc.dwords.size() > 2 ? gc.dwords[2] : 0u;
-                    const uint32_t d3 = gc.dwords.size() > 3 ? gc.dwords[3] : 0u;
-                    dev->sendTelemetry(41, "P_C%u s=%u o=%u n=%zu %08x,%08x,%08x,%08x",
-                                       diagConstUploads, gc.stage, gc.dstOffVec4s,
-                                       gc.dwords.size(), d0, d1, d2, d3);
-                }
                 emitGraphicsConstA540(w, gc);
                 diagConstUploads++;
             }
             pendingConsts.clear();
             return !w.overflow;
-        };
-
-        auto probeDraw0 = [&](uint32_t di, uint32_t prim, uint32_t cnt, bool isIdx,
-                              uint32_t i0, uint32_t i1, uint32_t i2) {
-            if (dev->draw3dSubmitCount != 0 || di != 0u) return;
-            const auto &d = curPipeline.desc;
-            const uint32_t o0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_out_reg[0] : d.vs_out_reg[0];
-            const uint32_t o1 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_out_reg[1] : d.vs_out_reg[1];
-            const uint32_t d0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_vpc_dst[0] : d.vs_vpc_dst[0];
-            const uint32_t vm = curPipeline.hasLinkageExt ? curPipeline.linkageExt.varmask[0] : 0u;
-            const uint32_t ij0 = curPipeline.hasLinkageExt ? (curPipeline.linkageExt.fs_ij_regid[0] & 0xffu)
-                                                           : (d.ps_ij_persp_pixel_regid & 0xffu);
-            const uint32_t po = curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0
-                                    ? (curPipeline.mrtExt.mrts[0].ps_output_regid & 0xffu)
-                                    : (d.ps_output_regid & 0xffu);
-            const uint32_t ph = curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0
-                                    ? (curPipeline.mrtExt.mrts[0].ps_output_half ? 1u : 0u)
-                                    : 0u;
-            dev->sendTelemetry(42, "P_D0 pr=%u n=%u ix=%u %u,%u,%u vp=%.0f,%.0f,%.0f,%.0f",
-                               prim, cnt, isIdx ? 1u : 0u, i0, i1, i2,
-                               curViewport.origin_x, curViewport.origin_y,
-                               curViewport.width, curViewport.height);
-            dev->sendTelemetry(43, "P_P0 vo=%u vs=%u pl=%u np=%u po=%x/%u ij=%x cu=%u cw=%u bl=%u",
-                               d.vs_out_count, d.vpc_stride, d.pos_loc, d.num_nonpos_var,
-                               po, ph, ij0, d.cull_mode, d.front_facing_cw, d.blend_enable);
-            dev->sendTelemetry(44, "P_L0 o0=%08x o1=%08x d0=%08x vm=%08x", o0, o1, d0, vm);
-
-            for (uint32_t ai = 0; ai < curVertex.attrCount && ai < 3u; ++ai) {
-                const auto &at = curVertex.attrs[ai];
-                uint32_t v0 = 0, v1 = 0;
-                float f0 = 0.f, f1 = 0.f;
-                uint32_t stride = 0;
-                if (at.buffer_index < curVertex.bindingCount && at.buffer_index < 8u) {
-                    const auto &bi = curVertex.bindings[at.buffer_index];
-                    stride = bi.stride;
-                    auto vit = dev->resources.find(bi.token_id);
-                    const uint64_t off = bi.offset + at.offset;
-                    if (vit != dev->resources.end() && vit->second.info.cpu_ptr &&
-                        off + 8ULL <= vit->second.info.size_bytes) {
-                        const auto *p = reinterpret_cast<const uint32_t *>(
-                            static_cast<const uint8_t *>(vit->second.info.cpu_ptr) + off);
-                        v0 = p[0]; v1 = p[1];
-                        std::memcpy(&f0, &v0, 4); std::memcpy(&f1, &v1, 4);
-                    }
-                }
-                dev->sendTelemetry(45, "P_V%u r=%x f=%u st=%u o=%u %08x,%08x (%.1f,%.1f)",
-                                   ai, at.dst_regid & 0xffu, at.vertex_format, stride, at.offset,
-                                   v0, v1, f0, f1);
-            }
-
-            auto findByVa = [&](uint64_t va, const uint8_t **outPtr, uint64_t *outAvail) -> bool {
-                if (!va) return false;
-                for (const auto &kv : dev->resources) {
-                    const auto &r = kv.second;
-                    if (r.gpuMapped && r.info.cpu_ptr && r.info.gpu_va &&
-                        va >= r.info.gpu_va && va < r.info.gpu_va + r.info.size_bytes) {
-                        const uint64_t delta = va - r.info.gpu_va;
-                        if (outPtr) *outPtr = static_cast<const uint8_t *>(r.info.cpu_ptr) + delta;
-                        if (outAvail) *outAvail = r.info.size_bytes - delta;
-                        return true;
-                    }
-                }
-                return false;
-            };
-
-            const RecordedBindless &fsBl = (curBindless[1].poolId != 0) ? curBindless[1] : curBindless[0];
-            uint32_t uboLogged = 0;
-            auto probePool = [&](const RecordedBindless &bl, uint32_t stg) {
-                if (!bl.poolId) return;
-                auto pit = dev->resources.find(bl.poolId);
-                if (pit == dev->resources.end() || !pit->second.info.cpu_ptr ||
-                    bl.poolOffset >= pit->second.info.size_bytes) return;
-                const uint64_t avail = pit->second.info.size_bytes - bl.poolOffset;
-                const uint64_t sliceBytes = bl.poolSliceBytes ? std::min<uint64_t>(bl.poolSliceBytes, avail) : avail;
-                const uint32_t slotCount = static_cast<uint32_t>(std::min<uint64_t>(sliceBytes / 64ULL, 200ULL));
-                const auto *slots = reinterpret_cast<const uint32_t *>(
-                    static_cast<const uint8_t *>(pit->second.info.cpu_ptr) + bl.poolOffset);
-                if (stg == 1u) {
-                    for (uint32_t t = 0; t < 4u && (NM_A740_SLOT_TEXTURE_BASE + t) < slotCount; ++t) {
-                        const uint32_t *td = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
-                        if (td[15] != kA540DescMagicTex) continue;
-                        const uint64_t tva = static_cast<uint64_t>(td[12]) | (static_cast<uint64_t>(td[13]) << 32);
-                        const uint8_t *tp = nullptr;
-                        uint64_t tav = 0;
-                        uint32_t p0 = 0, pm = 0, nz = 0;
-                        if (findByVa(tva, &tp, &tav) && tav >= 4ULL) {
-                            p0 = *reinterpret_cast<const uint32_t *>(tp);
-                            pm = *reinterpret_cast<const uint32_t *>(tp + ((tav / 2ULL) & ~3ULL));
-                            const uint64_t step = std::max<uint64_t>(4ULL, (tav / 256ULL) & ~3ULL);
-                            for (uint64_t off = 0; off + 4ULL <= tav && nz < 256u; off += step) {
-                                if (*reinterpret_cast<const uint32_t *>(tp + off) != 0u) nz++;
-                            }
-                        }
-                        dev->sendTelemetry(46, "P_T%u %08x %08x %llx nz=%u %08x/%08x",
-                                           t, td[0], td[1], static_cast<unsigned long long>(tva), nz, p0, pm);
-                    }
-                    uint32_t s0_0 = 0, s0_1 = 0, s1_0 = 0, s1_1 = 0;
-                    for (uint32_t s = 0; s < 2u && (NM_A740_SLOT_SAMPLER_BASE + s) < slotCount; ++s) {
-                        const uint32_t *sd = slots + (NM_A740_SLOT_SAMPLER_BASE + s) * 16u;
-                        if (sd[15] != kA540DescMagicSamp && (NM_A740_SLOT_INLINE_SAMP_BASE + s) < slotCount) {
-                            sd = slots + (NM_A740_SLOT_INLINE_SAMP_BASE + s) * 16u;
-                        }
-                        if (sd[15] == kA540DescMagicSamp) {
-                            if (s == 0u) { s0_0 = sd[0]; s0_1 = sd[1]; }
-                            else { s1_0 = sd[0]; s1_1 = sd[1]; }
-                        }
-                    }
-                    dev->sendTelemetry(48, "P_S s0=%08x,%08x s1=%08x,%08x", s0_0, s0_1, s1_0, s1_1);
-                }
-                for (uint32_t b = 0; b < 4u && uboLogged < 3u && (NM_A740_SLOT_BUFFER_BASE + b) < slotCount; ++b) {
-                    const uint32_t *bd = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
-                    if (bd[15] != kA540DescMagicUbo) continue;
-                    const uint64_t bva = static_cast<uint64_t>(bd[0]) | (static_cast<uint64_t>(bd[1]) << 32);
-                    const uint8_t *bp = nullptr;
-                    uint64_t bav = 0;
-                    uint32_t u0 = 0, u1 = 0;
-                    if (findByVa(bva, &bp, &bav) && bav >= 8ULL) {
-                        u0 = reinterpret_cast<const uint32_t *>(bp)[0];
-                        u1 = reinterpret_cast<const uint32_t *>(bp)[1];
-                    }
-                    dev->sendTelemetry(49, "P_U%u.%u va=%llx %08x,%08x",
-                                       stg, b, static_cast<unsigned long long>(bva), u0, u1);
-                    uboLogged++;
-                }
-            };
-            probePool(curBindless[0], 0u);
-            probePool(fsBl, 1u);
         };
 
         for (const auto &op : batch->ops) {
@@ -4146,7 +4100,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 }
                 case BatchOpKind::DrawPrimitives: {
                     if (op.arg2 == 0 || !flushDrawState()) break;
-                    probeDraw0(emitted3dDraws, op.arg0, op.arg2, false, op.arg1, 0u, 0u);
                     w.reg1(REG_A5XX_VFD_INDEX_OFFSET, op.arg1);
                     w.reg1(REG_A5XX_VFD_INSTANCE_START_OFFSET, op.arg4);
                     w.reg1(REG_A5XX_PC_RESTART_INDEX, 0xffffffffu);
@@ -4169,23 +4122,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         !idxIt->second.info.gpu_va) break;
 
                     const bool isU32 = (op.arg1 == NM_INDEX_TYPE_UINT32);
-                    if (dev->draw3dSubmitCount == 0 && emitted3dDraws < 3u) {
-                        uint32_t i0 = 0, i1 = 0, i2 = 0;
-                        if (idxIt->second.info.cpu_ptr && op.srcOffset < idxIt->second.info.size_bytes) {
-                            const uint8_t *ip = static_cast<const uint8_t *>(idxIt->second.info.cpu_ptr) + op.srcOffset;
-                            const uint64_t iav = idxIt->second.info.size_bytes - op.srcOffset;
-                            if (isU32 && iav >= 12ULL) {
-                                i0 = reinterpret_cast<const uint32_t *>(ip)[0];
-                                i1 = reinterpret_cast<const uint32_t *>(ip)[1];
-                                i2 = reinterpret_cast<const uint32_t *>(ip)[2];
-                            } else if (!isU32 && iav >= 6ULL) {
-                                i0 = reinterpret_cast<const uint16_t *>(ip)[0];
-                                i1 = reinterpret_cast<const uint16_t *>(ip)[1];
-                                i2 = reinterpret_cast<const uint16_t *>(ip)[2];
-                            }
-                        }
-                        probeDraw0(emitted3dDraws, op.arg0, op.arg2, true, i0, i1, i2);
-                    }
                     const uint64_t idxVa = idxIt->second.info.gpu_va + op.srcOffset;
                     const uint32_t restartVal =
                         (op.arg5 & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX)
@@ -4235,24 +4171,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
     uint64_t fence = 0;
     if (emittedIbWords > 0) {
-        if (dev->draw3dSubmitCount == 0 && lastRtTokenId != 0) {
-            auto rtit = dev->resources.find(lastRtTokenId);
-            if (rtit != dev->resources.end() && rtit->second.info.cpu_ptr && rtit->second.info.size_bytes >= 4ULL) {
-                const auto &rr = rtit->second;
-                const uint8_t *rp = static_cast<const uint8_t *>(rr.info.cpu_ptr);
-                const uint64_t sz = rr.info.size_bytes;
-                const uint32_t p0 = *reinterpret_cast<const uint32_t *>(rp);
-                const uint32_t pm = *reinterpret_cast<const uint32_t *>(rp + ((sz / 2ULL) & ~3ULL));
-                uint32_t nz = 0;
-                const uint64_t step = std::max<uint64_t>(4ULL, (sz / 1024ULL) & ~3ULL);
-                for (uint64_t off = 0; off + 4ULL <= sz && nz < 1024u; off += step) {
-                    if (*reinterpret_cast<const uint32_t *>(rp + off) != 0u) nz++;
-                }
-                dev->sendTelemetry(40, "P_RT f=%u st=%u va=%llx pre=%08x/%08x nz=%u",
-                                   rr.pixelFormat, rr.info.stride_bytes,
-                                   static_cast<unsigned long long>(rr.info.gpu_va), p0, pm, nz);
-            }
-        }
         dev->flushAllGpuMappedResourcesLocked();
         if (!dev->submitIbWordsLocked(emittedIbWords, fence)) {
             return NM_V2_ERR_BACKEND;
