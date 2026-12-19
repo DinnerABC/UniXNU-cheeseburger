@@ -134,7 +134,7 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
 
     NSSetUncaughtExceptionHandler(desktopUncaughtHandler);
     auto reportSink = [](const char *text) {
-        sendMeta(13, "MA UNK %.54s", text ? text : "");
+        sendMeta(13, "%.60s", text ? text : "");
     };
     CBMetalSetReportSend(reportSink, (void *)(uintptr_t)gDesktopConn);
     if (setReportSend) setReportSend(reportSink, (void *)(uintptr_t)gDesktopConn);
