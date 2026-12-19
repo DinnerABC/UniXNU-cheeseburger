@@ -3927,14 +3927,21 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
         uint32_t bf[4] = {0, 0, 0, 0};
         uint32_t vo = 0, nv = 0, vs = 0, vil = 0, fil = 0;
         uint32_t ac = 0, st0 = 0;
+        uint32_t vsOut0 = 0, vsVpcDst0 = 0, varMask0 = 0, vpW = 0, vpH = 0;
+        uint32_t attrFmt[3] = {0, 0, 0}, attrOff[3] = {0, 0, 0}, attrReg[3] = {0, 0, 0};
         uint32_t vd[4] = {0, 0, 0, 0};
+        uint32_t vd4[4] = {0, 0, 0, 0};
+        uint32_t vd2[4] = {0, 0, 0, 0};
         uint32_t idx[6] = {0, 0, 0, 0, 0, 0};
-        uint32_t fc[4] = {0, 0, 0, 0};
-        uint32_t bc[4] = {0, 0, 0, 0};
+        uint32_t vc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        uint32_t fc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        uint32_t bc[16] = {};
+        uint32_t vsBc[8] = {};
     };
     PerDrawDiag diagDraws[3] = {};
     uint32_t diagDrawCnt = 0;
-    uint32_t curFsConst4[4] = {0, 0, 0, 0};
+    uint32_t curVsConst8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t curFsConst8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     bool diagHasTex0 = false;
     uint32_t diagTex0Dw0 = 0, diagTex0Dw1 = 0, diagTex0Nz = 0, diagTex0Pm = 0;
     uint32_t diagTex0Dw2 = 0, diagTex0Dw3 = 0, diagTex0Dw4 = 0, diagTex0Dw5 = 0;
@@ -4047,17 +4054,24 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     diagFirstGcTag[diagFirstGcCnt++] =
                         (stBit << 15) | ((gc.dstOffVec4s & 0x7fu) << 8) | dw;
                 }
-                if (gc.stage == 0u && !gc.dwords.empty() && !diagHasFirstVsConst0) {
-                    diagFirstVsConst0 = gc.dwords[0];
-                    diagHasFirstVsConst0 = true;
+                if (gc.stage == 0u && !gc.dwords.empty()) {
+                    if (!diagHasFirstVsConst0) {
+                        diagFirstVsConst0 = gc.dwords[0];
+                        diagHasFirstVsConst0 = true;
+                    }
+                    const size_t baseDw = static_cast<size_t>(gc.dstOffVec4s) * 4u;
+                    for (size_t ci = 0; ci < gc.dwords.size() && (baseDw + ci) < 8u; ++ci) {
+                        curVsConst8[baseDw + ci] = gc.dwords[ci];
+                    }
                 }
                 if (gc.stage != 0u && !gc.dwords.empty()) {
                     if (!diagHasFirstFsConst0) {
                         diagFirstFsConst0 = gc.dwords[0];
                         diagHasFirstFsConst0 = true;
                     }
-                    for (size_t ci = 0; ci < 4u; ++ci) {
-                        curFsConst4[ci] = (ci < gc.dwords.size()) ? gc.dwords[ci] : 0u;
+                    const size_t baseDw = static_cast<size_t>(gc.dstOffVec4s) * 4u;
+                    for (size_t ci = 0; ci < gc.dwords.size() && (baseDw + ci) < 8u; ++ci) {
+                        curFsConst8[baseDw + ci] = gc.dwords[ci];
                     }
                 }
                 emitGraphicsConstA540(w, gc);
@@ -4265,11 +4279,12 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                                      ? curPipeline.mrtExt.mrts[0].color_write_mask
                                      : curPipeline.desc.color_write_mask) & 0xfu;
                         dd.ic = op.arg2;
-                        std::memcpy(dd.fc, curFsConst4, sizeof(dd.fc));
+                        std::memcpy(dd.vc, curVsConst8, sizeof(dd.vc));
+                        std::memcpy(dd.fc, curFsConst8, sizeof(dd.fc));
                         auto fsIt = dev->resources.find(curPipeline.desc.fs_token_id);
                         if (fsIt != dev->resources.end() && fsIt->second.info.cpu_ptr &&
-                            curPipeline.desc.fs_offset + 16ULL <= fsIt->second.info.size_bytes) {
-                            std::memcpy(dd.bc, static_cast<const uint8_t *>(fsIt->second.info.cpu_ptr) + curPipeline.desc.fs_offset, 16);
+                            curPipeline.desc.fs_offset + 64ULL <= fsIt->second.info.size_bytes) {
+                            std::memcpy(dd.bc, static_cast<const uint8_t *>(fsIt->second.info.cpu_ptr) + curPipeline.desc.fs_offset, 64);
                         }
                     }
                     w.reg1(REG_A5XX_VFD_INDEX_OFFSET, op.arg1);
@@ -4316,59 +4331,52 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                                      ? curPipeline.mrtExt.mrts[0].color_write_mask
                                      : curPipeline.desc.color_write_mask) & 0xfu;
                         dd.ic = op.arg2;
-                        std::memcpy(dd.fc, curFsConst4, sizeof(dd.fc));
+                        std::memcpy(dd.vc, curVsConst8, sizeof(dd.vc));
+                        std::memcpy(dd.fc, curFsConst8, sizeof(dd.fc));
                         dd.cu = curPipeline.desc.cull_mode;
                         dd.cw = curPipeline.desc.front_facing_cw ? 1u : 0u;
-                        if (curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0) {
-                            const auto &m = curPipeline.mrtExt.mrts[0];
-                            dd.bf[0] = m.src_rgb_factor;
-                            dd.bf[1] = m.dst_rgb_factor;
-                            dd.bf[2] = m.src_alpha_factor;
-                            dd.bf[3] = m.dst_alpha_factor;
-                        } else {
-                            dd.bf[0] = curPipeline.desc.src_rgb_factor;
-                            dd.bf[1] = curPipeline.desc.dst_rgb_factor;
-                            dd.bf[2] = curPipeline.desc.src_alpha_factor;
-                            dd.bf[3] = curPipeline.desc.dst_alpha_factor;
-                        }
+                        dd.vsOut0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_out_reg[0] : curPipeline.desc.vs_out_reg[0];
+                        dd.vsVpcDst0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_vpc_dst[0] : curPipeline.desc.vs_vpc_dst[0];
+                        dd.varMask0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.varmask[0] : 0xffffffffu;
+                        dd.vpW = static_cast<uint32_t>(curViewport.width);
+                        dd.vpH = static_cast<uint32_t>(curViewport.height);
                         dd.vo = curPipeline.desc.vs_out_count;
                         dd.nv = curPipeline.desc.num_nonpos_var;
                         dd.vs = curPipeline.desc.vpc_stride;
                         dd.vil = curPipeline.desc.vs_instrlen;
                         dd.fil = curPipeline.desc.fs_instrlen;
                         dd.ac = curVertex.attrCount;
+                        for (uint32_t ai = 0; ai < 3u && ai < curVertex.attrCount; ++ai) {
+                            dd.attrFmt[ai] = curVertex.attrs[ai].vertex_format;
+                            dd.attrOff[ai] = curVertex.attrs[ai].offset;
+                            dd.attrReg[ai] = curVertex.attrs[ai].dst_regid & 0xffu;
+                        }
                         if (curVertex.bindingCount > 0) {
                             dd.st0 = curVertex.bindings[0].stride;
                             auto vbIt = dev->resources.find(curVertex.bindings[0].token_id);
-                            if (vbIt != dev->resources.end() && vbIt->second.info.cpu_ptr &&
-                                curVertex.bindings[0].offset + 16ULL <= vbIt->second.info.size_bytes) {
-                                std::memcpy(dd.vd,
-                                            static_cast<const uint8_t *>(vbIt->second.info.cpu_ptr) + curVertex.bindings[0].offset,
-                                            16);
-                            }
-                        }
-                        if (idxIt->second.info.cpu_ptr) {
-                            const bool diagU32 = (op.arg1 == NM_INDEX_TYPE_UINT32);
-                            const uint32_t diagElemBytes = diagU32 ? 4u : 2u;
-                            const uint8_t *ip = static_cast<const uint8_t *>(idxIt->second.info.cpu_ptr) + op.srcOffset;
-                            for (uint32_t ii = 0; ii < 6u && ii < op.arg2; ++ii) {
-                                const uint64_t need = op.srcOffset + static_cast<uint64_t>(ii + 1u) * diagElemBytes;
-                                if (need > idxIt->second.info.size_bytes) break;
-                                if (diagU32) {
-                                    uint32_t v = 0;
-                                    std::memcpy(&v, ip + ii * 4u, 4);
-                                    dd.idx[ii] = v;
-                                } else {
-                                    uint16_t v = 0;
-                                    std::memcpy(&v, ip + ii * 2u, 2);
-                                    dd.idx[ii] = v;
+                            if (vbIt != dev->resources.end() && vbIt->second.info.cpu_ptr) {
+                                const uint8_t *vbp = static_cast<const uint8_t *>(vbIt->second.info.cpu_ptr) + curVertex.bindings[0].offset;
+                                const uint64_t avail = (vbIt->second.info.size_bytes > curVertex.bindings[0].offset)
+                                                           ? (vbIt->second.info.size_bytes - curVertex.bindings[0].offset)
+                                                           : 0ULL;
+                                if (avail >= 16ULL) std::memcpy(dd.vd, vbp, 16);
+                                if (avail >= 32ULL) std::memcpy(dd.vd4, vbp + 16, 16);
+                                if (dd.st0 > 0 && avail >= static_cast<uint64_t>(dd.st0) * 2ULL + 16ULL) {
+                                    std::memcpy(dd.vd2, vbp + dd.st0 * 2u, 16);
                                 }
                             }
                         }
                         auto fsIt = dev->resources.find(curPipeline.desc.fs_token_id);
                         if (fsIt != dev->resources.end() && fsIt->second.info.cpu_ptr &&
-                            curPipeline.desc.fs_offset + 16ULL <= fsIt->second.info.size_bytes) {
-                            std::memcpy(dd.bc, static_cast<const uint8_t *>(fsIt->second.info.cpu_ptr) + curPipeline.desc.fs_offset, 16);
+                            curPipeline.desc.fs_offset < fsIt->second.info.size_bytes) {
+                            const size_t copyN = static_cast<size_t>(std::min<uint64_t>(64ULL, fsIt->second.info.size_bytes - curPipeline.desc.fs_offset));
+                            std::memcpy(dd.bc, static_cast<const uint8_t *>(fsIt->second.info.cpu_ptr) + curPipeline.desc.fs_offset, copyN);
+                        }
+                        auto vsIt = dev->resources.find(curPipeline.desc.vs_token_id);
+                        if (vsIt != dev->resources.end() && vsIt->second.info.cpu_ptr &&
+                            curPipeline.desc.vs_offset < vsIt->second.info.size_bytes) {
+                            const size_t copyN = static_cast<size_t>(std::min<uint64_t>(32ULL, vsIt->second.info.size_bytes - curPipeline.desc.vs_offset));
+                            std::memcpy(dd.vsBc, static_cast<const uint8_t *>(vsIt->second.info.cpu_ptr) + curPipeline.desc.vs_offset, copyN);
                         }
                     }
 
@@ -4451,60 +4459,46 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
             dev->last3dTargetFence = fence;
         }
         dev->draw3dSubmitCount++;
-        if (dev->draw3dSubmitCount <= 4 || (dev->draw3dSubmitCount & 255ULL) == 0) {
-            dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u u=%u/%u c=%u",
+        if (dev->draw3dSubmitCount == 1) {
+            dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u c=%u",
                                static_cast<unsigned long long>(fence),
                                emittedIbWords, emitted3dDraws, emittedIdxDraws,
-                               diagTexCount, diagSampCount, diagVsUboCount, diagFsUboCount,
-                               diagConstUploads);
-        }
-        if (dev->draw3dSubmitCount <= 2) {
-            dev->sendTelemetry(4, "NMV2 DIAG f=%llu rt=%ux%u cl=%u/%u ubo=%x/%x at=%u bl=%u wm=%x",
-                               static_cast<unsigned long long>(fence),
-                               lastRtW, lastRtH, diagVsCl, diagFsCl,
-                               diagVsUboOff, diagFsUboOff, diagAttrCnt, diagBlend, diagWmask);
-        }
-        if (dev->draw3dSubmitCount == 1) {
-            if (lastRtTokenId != 0) {
-                auto rtIt = dev->resources.find(lastRtTokenId);
-                if (rtIt != dev->resources.end()) {
-                    dev->sendTelemetry(4, "NMV2 RT0 fmt=%u st=%u va=%llx",
-                                       rtIt->second.pixelFormat,
-                                       rtIt->second.info.stride_bytes,
-                                       static_cast<unsigned long long>(rtIt->second.info.gpu_va));
-                }
+                               diagTexCount, diagSampCount, diagConstUploads);
+            if (diagDrawCnt >= 2u) {
+                const auto &d1 = diagDraws[1];
+                dev->sendTelemetry(4, "NMV2 L1 o=%08x d=%08x m=%08x vp=%u/%u",
+                                   d1.vsOut0, d1.vsVpcDst0, d1.varMask0, d1.vpW, d1.vpH);
+                dev->sendTelemetry(4, "NMV2 A1 %x/%u/%x %x/%u/%x %x/%u/%x",
+                                   d1.attrFmt[0], d1.attrOff[0], d1.attrReg[0],
+                                   d1.attrFmt[1], d1.attrOff[1], d1.attrReg[1],
+                                   d1.attrFmt[2], d1.attrOff[2], d1.attrReg[2]);
+                dev->sendTelemetry(4, "NMV2 V1A %08x %08x %08x %08x",
+                                   d1.vd[0], d1.vd[1], d1.vd[2], d1.vd[3]);
+                dev->sendTelemetry(4, "NMV2 V1B %08x %08x %08x %08x",
+                                   d1.vd4[0], d1.vd4[1], d1.vd4[2], d1.vd4[3]);
+                dev->sendTelemetry(4, "NMV2 V1C %08x %08x %08x %08x",
+                                   d1.vd2[0], d1.vd2[1], d1.vd2[2], d1.vd2[3]);
+                dev->sendTelemetry(4, "NMV2 VC1A %08x %08x %08x %08x",
+                                   d1.vc[0], d1.vc[1], d1.vc[2], d1.vc[3]);
+                dev->sendTelemetry(4, "NMV2 VC1B %08x %08x %08x %08x",
+                                   d1.vc[4], d1.vc[5], d1.vc[6], d1.vc[7]);
+                dev->sendTelemetry(4, "NMV2 FC1A %08x %08x %08x %08x",
+                                   d1.fc[0], d1.fc[1], d1.fc[2], d1.fc[3]);
+                dev->sendTelemetry(4, "NMV2 FC1B %08x %08x %08x %08x",
+                                   d1.fc[4], d1.fc[5], d1.fc[6], d1.fc[7]);
+                dev->sendTelemetry(4, "NMV2 FS1A %08x %08x %08x %08x",
+                                   d1.bc[4], d1.bc[5], d1.bc[6], d1.bc[7]);
+                dev->sendTelemetry(4, "NMV2 FS1B %08x %08x %08x %08x",
+                                   d1.bc[8], d1.bc[9], d1.bc[10], d1.bc[11]);
+                dev->sendTelemetry(4, "NMV2 FS1C %08x %08x %08x %08x",
+                                   d1.bc[12], d1.bc[13], d1.bc[14], d1.bc[15]);
+                dev->sendTelemetry(4, "NMV2 VS1A %08x %08x %08x %08x",
+                                   d1.vsBc[0], d1.vsBc[1], d1.vsBc[2], d1.vsBc[3]);
             }
-            if (diagHasTex0) {
-                dev->sendTelemetry(4, "NMV2 T0 d=%08x/%08x nz=%u pm=%08x",
-                                   diagTex0Dw0, diagTex0Dw1, diagTex0Nz, diagTex0Pm);
-                dev->sendTelemetry(4, "NMV2 T0B %08x %08x %08x %08x",
-                                   diagTex0Dw2, diagTex0Dw3, diagTex0Dw4, diagTex0Dw5);
-            }
-            if (diagHasSamp0) {
-                dev->sendTelemetry(4, "NMV2 S0 %08x %08x %08x",
-                                   diagSamp0Dw[0], diagSamp0Dw[1], diagSamp0Dw[2]);
-            }
-            dev->sendTelemetry(4, "NMV2 K0 %04x %04x %04x %04x vc=%08x",
-                               diagFirstGcTag[0], diagFirstGcTag[1],
-                               diagFirstGcTag[2], diagFirstGcTag[3], diagFirstVsConst0);
-            dev->sendTelemetry(4, "NMV2 K1 %04x %04x %04x %04x",
-                               diagFirstGcTag[4], diagFirstGcTag[5],
-                               diagFirstGcTag[6], diagFirstGcTag[7]);
-            for (uint32_t di = 0; di < diagDrawCnt; ++di) {
-                const auto &dd = diagDraws[di];
-                dev->sendTelemetry(4, "NMV2 D%u fo=%x/%u ij=%x r=%u/%u b=%u/%x c=%u",
-                                   di, dd.fo, dd.hp, dd.ij, dd.fr, dd.hr, dd.bl, dd.wm, dd.ic);
-                dev->sendTelemetry(4, "NMV2 P%u cu=%u/%u bf=%x/%x/%x/%x vo=%u/%u/%u il=%u/%u",
-                                   di, dd.cu, dd.cw, dd.bf[0], dd.bf[1], dd.bf[2], dd.bf[3],
-                                   dd.vo, dd.nv, dd.vs, dd.vil, dd.fil);
-                dev->sendTelemetry(4, "NMV2 V%u a=%u s=%u %08x %08x %08x %08x",
-                                   di, dd.ac, dd.st0, dd.vd[0], dd.vd[1], dd.vd[2], dd.vd[3]);
-                dev->sendTelemetry(4, "NMV2 I%u %u,%u,%u,%u,%u,%u",
-                                   di, dd.idx[0], dd.idx[1], dd.idx[2], dd.idx[3], dd.idx[4], dd.idx[5]);
-                dev->sendTelemetry(4, "NMV2 C%u %08x %08x %08x %08x",
-                                   di, dd.fc[0], dd.fc[1], dd.fc[2], dd.fc[3]);
-                dev->sendTelemetry(4, "NMV2 B%u %08x %08x %08x %08x",
-                                   di, dd.bc[0], dd.bc[1], dd.bc[2], dd.bc[3]);
+            if (diagDrawCnt >= 3u) {
+                const auto &d2 = diagDraws[2];
+                dev->sendTelemetry(4, "NMV2 D2V %08x %08x fc=%08x/%08x",
+                                   d2.vd2[0], d2.vd2[1], d2.fc[0], d2.fc[1]);
             }
         }
     } else {
@@ -4517,7 +4511,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     dev->telemetry.sysmem_pass_count += batch->renderPasses;
     dev->telemetry.last_submit_ns = nowUptimeNs();
 
-    if (dev->telemetry.submit_count <= 2 || (dev->telemetry.submit_count & 255ULL) == 0) {
+    if (dev->telemetry.submit_count == 1) {
         dev->sendTelemetry(3, "NMV2 SUB f=%llu c=%llu b=%u r=%u d=%u e=%u",
                            static_cast<unsigned long long>(fence),
                            static_cast<unsigned long long>(dev->telemetry.submit_count),
