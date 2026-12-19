@@ -1210,6 +1210,12 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
     w.u32(0);
 
     w.eventWrite(PC_CCU_INVALIDATE_COLOR);
+    w.pkt4(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN, 5);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0x12);
 
     w.reg1(REG_A5XX_PC_POWER_CNTL, 3);
     w.reg1(REG_A5XX_VFD_POWER_CNTL, 3);
@@ -1268,7 +1274,8 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
                A5XX_SP_FS_MRT_REG_COLOR_FORMAT(rbf.fmt) |
                cond(rbf.srgb, A5XX_SP_FS_MRT_REG_COLOR_SRGB));
 
-        w.pkt4(REG_A5XX_RB_MRT_FLAG_BUFFER_ADDR(i), 3);
+        w.pkt4(REG_A5XX_RB_MRT_FLAG_BUFFER_ADDR(i), 4);
+        w.u32(0);
         w.u32(0);
         w.u32(0);
         w.u32(0);
@@ -2073,6 +2080,13 @@ static void emitPassEndA540(Pm4Writer &w, NmV2Device *dev) {
         w.eventWrite(PC_CCU_FLUSH_COLOR_TS);
         w.eventWrite(PC_CCU_FLUSH_DEPTH_TS);
     }
+    w.waitForIdle();
+    w.pkt4(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN, 5);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0x12);
     w.waitForIdle();
 }
 
@@ -3778,6 +3792,9 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t diagVsUboCount = 0;
     uint32_t diagFsUboCount = 0;
     uint32_t diagConstUploads = 0;
+    uint32_t diagVsCl = 0, diagFsCl = 0;
+    uint32_t diagVsUboOff = 0xffffu, diagFsUboOff = 0xffffu;
+    uint32_t diagAttrCnt = 0, diagBlend = 0, diagWmask = 0;
     uint32_t emittedIbWords = 0;
     uint32_t lastRtW = 0, lastRtH = 0;
     uint64_t lastRtTokenId = 0;
@@ -4052,6 +4069,13 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
         }
         if (emitted3dDraws > 0 && !w.overflow && w.pos > 0) {
             emittedIbWords = w.pos;
+            diagVsCl = curPipeline.desc.vs_constlen_vec4s;
+            diagFsCl = curPipeline.desc.fs_constlen_vec4s;
+            diagVsUboOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved0 : 0xffffu;
+            diagFsUboOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved1 : 0xffffu;
+            diagAttrCnt = curVertex.attrCount;
+            diagWmask = curPipeline.desc.color_write_mask & 0xfu;
+            diagBlend = curPipeline.desc.blend_enable != 0 ? 1u : 0u;
         }
     }
 
@@ -4072,6 +4096,12 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                                emittedIbWords, emitted3dDraws, emittedIdxDraws,
                                diagTexCount, diagSampCount, diagVsUboCount, diagFsUboCount,
                                diagConstUploads);
+        }
+        if (dev->draw3dSubmitCount <= 3) {
+            dev->sendTelemetry(4, "NMV2 DIAG f=%llu rt=%ux%u cl=%u/%u ubo=%x/%x at=%u bl=%u wm=%x",
+                               static_cast<unsigned long long>(fence),
+                               lastRtW, lastRtH, diagVsCl, diagFsCl,
+                               diagVsUboOff, diagFsUboOff, diagAttrCnt, diagBlend, diagWmask);
         }
     } else {
         if (!dev->submitHwNopFenceLocked(fence)) {
