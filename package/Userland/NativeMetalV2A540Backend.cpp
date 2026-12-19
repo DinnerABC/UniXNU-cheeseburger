@@ -3896,7 +3896,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 extraUboDirty[1] = false;
             }
             for (const auto &gc : pendingConsts) {
-                if (dev->draw3dSubmitCount == 0 && diagConstUploads < 8u) {
+                if (dev->draw3dSubmitCount == 0 && diagConstUploads < 4u) {
                     const uint32_t d0 = gc.dwords.size() > 0 ? gc.dwords[0] : 0u;
                     const uint32_t d1 = gc.dwords.size() > 1 ? gc.dwords[1] : 0u;
                     const uint32_t d2 = gc.dwords.size() > 2 ? gc.dwords[2] : 0u;
@@ -3914,7 +3914,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
         auto probeDraw0 = [&](uint32_t di, uint32_t prim, uint32_t cnt, bool isIdx,
                               uint32_t i0, uint32_t i1, uint32_t i2) {
-            if (dev->draw3dSubmitCount != 0 || di >= 3u) return;
+            if (dev->draw3dSubmitCount != 0 || di != 0u) return;
             const auto &d = curPipeline.desc;
             const uint32_t o0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_out_reg[0] : d.vs_out_reg[0];
             const uint32_t o1 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_out_reg[1] : d.vs_out_reg[1];
@@ -3925,18 +3925,19 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
             const uint32_t po = curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0
                                     ? (curPipeline.mrtExt.mrts[0].ps_output_regid & 0xffu)
                                     : (d.ps_output_regid & 0xffu);
-            dev->sendTelemetry(42, "P_D%u pr=%u n=%u ix=%u %u,%u,%u vp=%.0f,%.0f,%.0f,%.0f",
-                               di, prim, cnt, isIdx ? 1u : 0u, i0, i1, i2,
+            const uint32_t ph = curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0
+                                    ? (curPipeline.mrtExt.mrts[0].ps_output_half ? 1u : 0u)
+                                    : 0u;
+            dev->sendTelemetry(42, "P_D0 pr=%u n=%u ix=%u %u,%u,%u vp=%.0f,%.0f,%.0f,%.0f",
+                               prim, cnt, isIdx ? 1u : 0u, i0, i1, i2,
                                curViewport.origin_x, curViewport.origin_y,
                                curViewport.width, curViewport.height);
-            dev->sendTelemetry(43, "P_P%u vo=%u vs=%u pl=%u np=%u po=%x ij=%x cu=%u cw=%u bl=%u",
-                               di, d.vs_out_count, d.vpc_stride, d.pos_loc, d.num_nonpos_var,
-                               po, ij0, d.cull_mode, d.front_facing_cw, d.blend_enable);
-            dev->sendTelemetry(44, "P_L%u o0=%08x o1=%08x d0=%08x vm=%08x", di, o0, o1, d0, vm);
-            if (di != 0u) return;
+            dev->sendTelemetry(43, "P_P0 vo=%u vs=%u pl=%u np=%u po=%x/%u ij=%x cu=%u cw=%u bl=%u",
+                               d.vs_out_count, d.vpc_stride, d.pos_loc, d.num_nonpos_var,
+                               po, ph, ij0, d.cull_mode, d.front_facing_cw, d.blend_enable);
+            dev->sendTelemetry(44, "P_L0 o0=%08x o1=%08x d0=%08x vm=%08x", o0, o1, d0, vm);
 
-            // Probe vertex attributes + first 2 dwords/floats
-            for (uint32_t ai = 0; ai < curVertex.attrCount && ai < 4u; ++ai) {
+            for (uint32_t ai = 0; ai < curVertex.attrCount && ai < 3u; ++ai) {
                 const auto &at = curVertex.attrs[ai];
                 uint32_t v0 = 0, v1 = 0;
                 float f0 = 0.f, f1 = 0.f;
@@ -3959,9 +3960,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                                    v0, v1, f0, f1);
             }
 
-            // Helper to read CPU memory by GPU VA
-            auto findByVa = [&](uint64_t va, const uint8_t **outPtr, uint64_t *outAvail,
-                                uint32_t *outFmt, uint32_t *outStride, uint32_t *outW, uint32_t *outH) -> bool {
+            auto findByVa = [&](uint64_t va, const uint8_t **outPtr, uint64_t *outAvail) -> bool {
                 if (!va) return false;
                 for (const auto &kv : dev->resources) {
                     const auto &r = kv.second;
@@ -3970,18 +3969,14 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         const uint64_t delta = va - r.info.gpu_va;
                         if (outPtr) *outPtr = static_cast<const uint8_t *>(r.info.cpu_ptr) + delta;
                         if (outAvail) *outAvail = r.info.size_bytes - delta;
-                        if (outFmt) *outFmt = r.pixelFormat;
-                        if (outStride) *outStride = r.info.stride_bytes;
-                        if (outW) *outW = static_cast<uint32_t>(r.info.size_bytes);
-                        if (outH) *outH = r.info.stride_bytes;
                         return true;
                     }
                 }
                 return false;
             };
 
-            // Probe FS textures, samplers, and VS/FS UBOs
             const RecordedBindless &fsBl = (curBindless[1].poolId != 0) ? curBindless[1] : curBindless[0];
+            uint32_t uboLogged = 0;
             auto probePool = [&](const RecordedBindless &bl, uint32_t stg) {
                 if (!bl.poolId) return;
                 auto pit = dev->resources.find(bl.poolId);
@@ -3997,46 +3992,47 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         const uint32_t *td = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
                         if (td[15] != kA540DescMagicTex) continue;
                         const uint64_t tva = static_cast<uint64_t>(td[12]) | (static_cast<uint64_t>(td[13]) << 32);
-                        dev->sendTelemetry(46, "P_T%u d0=%08x d1=%08x d2=%08x va=%llx",
-                                           t, td[0], td[1], td[2], static_cast<unsigned long long>(tva));
                         const uint8_t *tp = nullptr;
                         uint64_t tav = 0;
-                        uint32_t tfmt = 0, tst = 0, tw = 0, th = 0;
-                        if (findByVa(tva, &tp, &tav, &tfmt, &tst, &tw, &th) && tav >= 4ULL) {
-                            const uint32_t p0 = *reinterpret_cast<const uint32_t *>(tp);
-                            const uint32_t pm = *reinterpret_cast<const uint32_t *>(tp + ((tav / 2ULL) & ~3ULL));
-                            uint32_t nz = 0;
+                        uint32_t p0 = 0, pm = 0, nz = 0;
+                        if (findByVa(tva, &tp, &tav) && tav >= 4ULL) {
+                            p0 = *reinterpret_cast<const uint32_t *>(tp);
+                            pm = *reinterpret_cast<const uint32_t *>(tp + ((tav / 2ULL) & ~3ULL));
                             const uint64_t step = std::max<uint64_t>(4ULL, (tav / 256ULL) & ~3ULL);
                             for (uint64_t off = 0; off + 4ULL <= tav && nz < 256u; off += step) {
                                 if (*reinterpret_cast<const uint32_t *>(tp + off) != 0u) nz++;
                             }
-                            dev->sendTelemetry(47, "P_TP%u %ux%u f=%u nz=%u p0=%08x pm=%08x",
-                                               t, tw, th, tfmt, nz, p0, pm);
                         }
+                        dev->sendTelemetry(46, "P_T%u %08x %08x %llx nz=%u %08x/%08x",
+                                           t, td[0], td[1], static_cast<unsigned long long>(tva), nz, p0, pm);
                     }
-                    for (uint32_t s = 0; s < 3u && (NM_A740_SLOT_SAMPLER_BASE + s) < slotCount; ++s) {
+                    uint32_t s0_0 = 0, s0_1 = 0, s1_0 = 0, s1_1 = 0;
+                    for (uint32_t s = 0; s < 2u && (NM_A740_SLOT_SAMPLER_BASE + s) < slotCount; ++s) {
                         const uint32_t *sd = slots + (NM_A740_SLOT_SAMPLER_BASE + s) * 16u;
                         if (sd[15] != kA540DescMagicSamp && (NM_A740_SLOT_INLINE_SAMP_BASE + s) < slotCount) {
                             sd = slots + (NM_A740_SLOT_INLINE_SAMP_BASE + s) * 16u;
                         }
                         if (sd[15] == kA540DescMagicSamp) {
-                            dev->sendTelemetry(48, "P_S%u %08x %08x %08x", s, sd[0], sd[1], sd[2]);
+                            if (s == 0u) { s0_0 = sd[0]; s0_1 = sd[1]; }
+                            else { s1_0 = sd[0]; s1_1 = sd[1]; }
                         }
                     }
+                    dev->sendTelemetry(48, "P_S s0=%08x,%08x s1=%08x,%08x", s0_0, s0_1, s1_0, s1_1);
                 }
-                for (uint32_t b = 0; b < 4u && (NM_A740_SLOT_BUFFER_BASE + b) < slotCount; ++b) {
+                for (uint32_t b = 0; b < 4u && uboLogged < 3u && (NM_A740_SLOT_BUFFER_BASE + b) < slotCount; ++b) {
                     const uint32_t *bd = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
                     if (bd[15] != kA540DescMagicUbo) continue;
                     const uint64_t bva = static_cast<uint64_t>(bd[0]) | (static_cast<uint64_t>(bd[1]) << 32);
                     const uint8_t *bp = nullptr;
                     uint64_t bav = 0;
                     uint32_t u0 = 0, u1 = 0;
-                    if (findByVa(bva, &bp, &bav, nullptr, nullptr, nullptr, nullptr) && bav >= 8ULL) {
+                    if (findByVa(bva, &bp, &bav) && bav >= 8ULL) {
                         u0 = reinterpret_cast<const uint32_t *>(bp)[0];
                         u1 = reinterpret_cast<const uint32_t *>(bp)[1];
                     }
                     dev->sendTelemetry(49, "P_U%u.%u va=%llx %08x,%08x",
                                        stg, b, static_cast<unsigned long long>(bva), u0, u1);
+                    uboLogged++;
                 }
             };
             probePool(curBindless[0], 0u);
