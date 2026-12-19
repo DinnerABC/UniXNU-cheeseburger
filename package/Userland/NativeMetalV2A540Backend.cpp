@@ -33,7 +33,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -158,15 +157,13 @@ struct NmV2Device {
 
     NmV2TelemetrySnapshot telemetry{};
     uint64_t retiredCount = 0;
-    std::string lastError;
+    char lastError[256] = {};
 
     void setErrorLocked(const char *fmt, ...) {
-        char buf[256];
         va_list ap;
         va_start(ap, fmt);
-        vsnprintf(buf, sizeof(buf), fmt, ap);
+        vsnprintf(lastError, sizeof(lastError), fmt, ap);
         va_end(ap);
-        lastError = buf;
     }
 
     void sendTelemetry(uint64_t handle, const char *fmt, ...) {
@@ -767,8 +764,9 @@ void nm_v2_device_destroy(NmV2Device *dev) {
 uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len) {
     if (!dev || !buf || buf_len == 0) return 0;
     std::lock_guard<std::mutex> g(dev->lock);
-    const size_t n = std::min<size_t>(dev->lastError.size(), buf_len - 1);
-    std::memcpy(buf, dev->lastError.data(), n);
+    const size_t len = strnlen(dev->lastError, sizeof(dev->lastError));
+    const size_t n = std::min<size_t>(len, buf_len - 1);
+    std::memcpy(buf, dev->lastError, n);
     buf[n] = '\0';
     return static_cast<uint32_t>(n);
 }

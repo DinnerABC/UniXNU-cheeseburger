@@ -229,6 +229,8 @@ def main() -> int:
                 "-isysroot",
                 sdk,
                 "-bundle",
+                "-Wl,-U,_OBJC_CLASS_$__MTLDevice",
+                "-Wl,-U,_OBJC_METACLASS_$__MTLDevice",
                 str(nmv2_obj),
                 str(backend_obj),
                 "-framework",
@@ -250,10 +252,16 @@ def main() -> int:
 
     subprocess.run(["strip", "-x", str(plugin_exe)], check=True, env=ENV)
 
-    # Verify principal class symbol and clean system-only dylib linkage
+    # Verify principal class symbol, iOS 16 libc++ ABI compatibility, and clean dylib linkage
     exports = subprocess.check_output(["nm", "-gU", str(plugin_exe)], text=True)
     if "_OBJC_CLASS_$_NativeAdrenoMetalDevice" not in exports:
         sys.exit("NativeAdrenoMetal16 missing _OBJC_CLASS_$_NativeAdrenoMetalDevice")
+    undefs = subprocess.check_output(["nm", "-u", str(plugin_exe)], text=True)
+    if "_OBJC_CLASS_$__MTLDevice" not in undefs:
+        sys.exit("NativeAdrenoMetal16 missing _MTLDevice superclass reference")
+    for forbidden_sym in ("__grow_by_and_replace", "IOGPUMetalDevice"):
+        if forbidden_sym in undefs:
+            sys.exit(f"NativeAdrenoMetal16 references iOS 16-incompatible symbol {forbidden_sym}")
     otool_deps = subprocess.check_output(["otool", "-L", str(plugin_exe)], text=True)
     for forbidden in ("IOGPU", "QcomGPUCompiler", "libLLVM", "NativeAdrenoMetalBackend"):
         if forbidden in otool_deps:
