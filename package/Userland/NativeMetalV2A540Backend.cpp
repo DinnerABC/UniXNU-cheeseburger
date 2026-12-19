@@ -521,18 +521,27 @@ uint16_t nm_v2_map_mtl_pixel_format(uint64_t mtl_fmt) {
         case 123: return NM_FMT_RGBA32_UINT;
         case 124: return NM_FMT_RGBA32_SINT;
         case 125: return NM_FMT_RGBA32_FLOAT;
+        case 240: return NM_FMT_RG8_UNORM; // BGRG422 (2B)
+        case 241: return NM_FMT_RG8_UNORM; // GBGR422 (2B)
         case 250: return NM_FMT_DEPTH16_UNORM;
         case 252: return NM_FMT_DEPTH32_FLOAT;
         case 253: return NM_FMT_STENCIL8;
         case 255: return NM_FMT_DEPTH32_FLOAT_STENCIL8; // Depth24Unorm_Stencil8
         case 260: return NM_FMT_DEPTH32_FLOAT_STENCIL8;
+        case 261: return NM_FMT_DEPTH32_FLOAT_STENCIL8; // X32_Stencil8
+        case 262: return NM_FMT_DEPTH32_FLOAT_STENCIL8; // X24_Stencil8
         case 500: return NM_FMT_YCBCR_420V;
         case 501: return NM_FMT_YCBCR_420F;
         case 502: return NM_FMT_YCBCR_P010;
-        case 550: return NM_FMT_BGRA8_UNORM; // BGR10_XR
-        case 551: return NM_FMT_BGRA8_UNORM_SRGB; // BGR10_XR_sRGB
+        case 505: return NM_FMT_YCBCR_420V; // private iOS YCbCr 420
+        case 506: return NM_FMT_YCBCR_420F;
+        case 507: return NM_FMT_YCBCR_P010;
+        case 550: return NM_FMT_BGRA8_UNORM;
+        case 551: return NM_FMT_BGRA8_UNORM_SRGB;
         case 552: return NM_FMT_RGBA16_FLOAT; // BGRA10_XR (8B)
         case 553: return NM_FMT_RGBA16_FLOAT; // BGRA10_XR_sRGB (8B)
+        case 554: return NM_FMT_BGRA8_UNORM; // BGR10_XR (4B)
+        case 555: return NM_FMT_BGRA8_UNORM_SRGB; // BGR10_XR_sRGB (4B)
         default:  return NM_FMT_NONE;
     }
 }
