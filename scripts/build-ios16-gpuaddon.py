@@ -16,6 +16,7 @@ Apple static trustcache modules.
 """
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -33,6 +34,8 @@ ENV = dict(os.environ, DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer
 ROOT = Path("/Volumes/Data/cheeseburger-unixnu")
 DEVICE = ROOT / "UniXNU-cheeseburger"
 NATIVEMETAL = ROOT / "NativeMetal"
+MESA_SRC = ROOT / ".cache/mesa-src"
+MESA_BLD = ROOT / ".cache/mesa-build-ios16"
 OUT = ROOT / "out/ios16-gpuaddon"
 ORIGINAL_TC = ROOT / "UniXNU/out/ipsw/20H392/20H392-static-system-trustcache.bundle"
 ORIGINAL_TC_SHA = "eb1475f643f45a974ebd40596f6e2b1cdf40205d2ca3c6094d774886099399c3"
@@ -151,21 +154,65 @@ def main() -> int:
 
     plugin_exe = bundle / "NativeAdrenoMetal16"
     nmv2_mm = NATIVEMETAL / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-    mtlb_cpp = NATIVEMETAL / "cpp/air-to-nir/src/mtlb_parser.cpp"
+    air_dir = NATIVEMETAL / "cpp/air-to-nir"
     backend_cpp = DEVICE / "package/Userland/NativeMetalV2A540Backend.cpp"
     if not nmv2_mm.is_file():
         sys.exit(f"missing upstream NativeAdrenoMetalV2.mm at {nmv2_mm}")
-    if not mtlb_cpp.is_file():
-        sys.exit(f"missing upstream mtlb_parser.cpp at {mtlb_cpp}")
     if not backend_cpp.is_file():
         sys.exit(f"missing NativeMetalV2A540Backend.cpp at {backend_cpp}")
 
-    with tempfile.TemporaryDirectory(prefix="nmv2-a540-build-") as tmp:
-        nmv2_obj = Path(tmp) / "NativeAdrenoMetalV2.o"
-        mtlb_obj = Path(tmp) / "mtlb_parser.o"
-        backend_obj = Path(tmp) / "NativeMetalV2A540Backend.o"
+    air_srcs = [
+        "mtlb_parser.cpp",
+        "bitcode_reader.cpp",
+        "air_metadata.cpp",
+        "air_to_nir.cpp",
+        "ir3_pipeline.cpp",
+        "air_to_nir_cabi.cpp",
+        "air_cache.cpp",
+    ]
+    for fname in air_srcs:
+        if not (air_dir / "src" / fname).is_file():
+            sys.exit(f"missing upstream air-to-nir source {air_dir / 'src' / fname}")
 
-        subprocess.run(
+    mesa_archives = [
+        MESA_BLD / "src/freedreno/ir3/libfreedreno_ir3.a",
+        MESA_BLD / "src/freedreno/isa/libir3encode.a",
+        MESA_BLD / "src/freedreno/isa/libir3decode.a",
+        MESA_BLD / "src/freedreno/common/libfreedreno_common.a",
+        MESA_BLD / "src/compiler/nir/libnir.a",
+        MESA_BLD / "src/compiler/isaspec/libisaspec.a",
+        MESA_BLD / "src/compiler/libcompiler.a",
+        MESA_BLD / "src/util/libmesa_util.a",
+        MESA_BLD / "src/c11/impl/libmesa_util_c11.a",
+        MESA_BLD / "src/util/libmesa_util_simd.a",
+        MESA_BLD / "src/util/blake3/libblake3.a",
+    ]
+    for lib in mesa_archives:
+        if not lib.is_file():
+            sys.exit(f"missing cross-compiled iOS 16 Mesa archive {lib}")
+
+    mesa_include_flags = [
+        "-isystem", str(MESA_SRC / "include"),
+        "-isystem", str(MESA_SRC / "src"),
+        "-isystem", str(MESA_SRC / "src/compiler"),
+        "-isystem", str(MESA_SRC / "src/compiler/nir"),
+        "-isystem", str(MESA_SRC / "src/freedreno"),
+        "-isystem", str(MESA_SRC / "src/freedreno/common"),
+        "-isystem", str(MESA_SRC / "src/freedreno/ir3"),
+        "-isystem", str(MESA_BLD / "src"),
+        "-isystem", str(MESA_BLD / "src/compiler"),
+        "-isystem", str(MESA_BLD / "src/compiler/nir"),
+        "-isystem", str(MESA_BLD / "src/freedreno/ir3"),
+        "-isystem", str(MESA_BLD / "src/freedreno/isa"),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="nmv2-a540-build-") as tmp:
+        tmp_dir = Path(tmp)
+        nmv2_obj = tmp_dir / "NativeAdrenoMetalV2.o"
+        backend_obj = tmp_dir / "NativeMetalV2A540Backend.o"
+        air_objs = [tmp_dir / f"{fname}.o" for fname in air_srcs]
+
+        compile_jobs: list[list[str]] = [
             [
                 "xcrun",
                 "clang++",
@@ -177,7 +224,6 @@ def main() -> int:
                 "-O2",
                 "-fobjc-arc",
                 "-DNM_V2_A540=1",
-                "-DNM_V2_NO_AIR_COMPILER=1",
                 "-I",
                 str(NATIVEMETAL / "objc/NativeAdrenoMetalV2"),
                 "-I",
@@ -185,38 +231,12 @@ def main() -> int:
                 "-I",
                 str(NATIVEMETAL / "cpp/pm4-a740/include"),
                 "-I",
-                str(NATIVEMETAL / "cpp/air-to-nir/include"),
+                str(air_dir / "include"),
                 "-c",
                 str(nmv2_mm),
                 "-o",
                 str(nmv2_obj),
             ],
-            check=True,
-            env=ENV,
-        )
-
-        subprocess.run(
-            [
-                "xcrun",
-                "clang++",
-                "-target",
-                "arm64-apple-ios16.0",
-                "-isysroot",
-                sdk,
-                "-std=c++17",
-                "-O2",
-                "-I",
-                str(NATIVEMETAL / "cpp/air-to-nir/include"),
-                "-c",
-                str(mtlb_cpp),
-                "-o",
-                str(mtlb_obj),
-            ],
-            check=True,
-            env=ENV,
-        )
-
-        subprocess.run(
             [
                 "xcrun",
                 "clang++",
@@ -241,9 +261,44 @@ def main() -> int:
                 "-o",
                 str(backend_obj),
             ],
-            check=True,
-            env=ENV,
-        )
+        ]
+        for fname, obj in zip(air_srcs, air_objs):
+            compile_jobs.append(
+                [
+                    "xcrun",
+                    "clang++",
+                    "-target",
+                    "arm64-apple-ios16.0",
+                    "-isysroot",
+                    sdk,
+                    "-std=c++17",
+                    "-O2",
+                    "-Wno-c++20-extensions",
+                    "-DHAVE_FUNC_ATTRIBUTE_PACKED=1",
+                    "-DNM_AIR_HAS_MESA=1",
+                    "-DNDEBUG",
+                    "-DUTIL_ARCH_LITTLE_ENDIAN=1",
+                    "-DUTIL_ARCH_BIG_ENDIAN=0",
+                    "-DHAVE_PTHREAD=1",
+                    "-DHAVE_TIMESPEC_GET=1",
+                    "-DHAVE_STRUCT_TIMESPEC=1",
+                    "-I",
+                    str(air_dir / "include"),
+                    "-I",
+                    str(air_dir / "src"),
+                    *mesa_include_flags,
+                    "-c",
+                    str(air_dir / "src" / fname),
+                    "-o",
+                    str(obj),
+                ]
+            )
+
+        def run_compile(cmd: list[str]) -> None:
+            subprocess.run(cmd, check=True, env=ENV)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(compile_jobs))) as pool:
+            list(pool.map(run_compile, compile_jobs))
 
         subprocess.run(
             [
@@ -254,11 +309,15 @@ def main() -> int:
                 "-isysroot",
                 sdk,
                 "-bundle",
+                "-Wl,-dead_strip",
                 "-Wl,-U,_OBJC_CLASS_$__MTLDevice",
                 "-Wl,-U,_OBJC_METACLASS_$__MTLDevice",
                 str(nmv2_obj),
-                str(mtlb_obj),
+                *(str(o) for o in air_objs),
                 str(backend_obj),
+                *(str(lib) for lib in mesa_archives),
+                "-lz",
+                "-lm",
                 "-framework",
                 "Foundation",
                 "-framework",
