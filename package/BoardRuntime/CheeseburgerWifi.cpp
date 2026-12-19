@@ -21,7 +21,7 @@
 //   cb-wifi=1            enable bring-up (opt-in; safe no-op when unset)
 //   cb-wifi-wait-ui=1    strict desktop-first gate: abort if UI frames < 2 (default 1; 0 = fixed delay)
 //   cb-wifi-wait-max=240 max seconds to wait for UI frames before aborting (default 240)
-//   cb-wifi-settle=5     extra settle seconds after UI frames appear (default 5)
+//   cb-wifi-settle=10    extra settle seconds after UI frames appear (default 10)
 //   cb-wifi-delay=15    fixed delay seconds when cb-wifi-wait-ui=0 (default 15)
 //   cb-wifi-max=99      stop after stage N (1..6) for staged bring-up
 //   cb-wifi-irq=0       0 = worker-thread CE polling (default), 1 = attach 12 CE SPIs
@@ -61,7 +61,6 @@ volatile uint32_t native_wifi_note_n;
 
 extern volatile uint64_t p20_display_frames __attribute__((weak_import));
 extern volatile uint32_t native_legacy_frame_count __attribute__((weak_import));
-void cheeseburger_bootlog_step(const char *) __attribute__((weak_import));
 IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 void sheng_wifi_net_start(const uint8_t mac[6]);
 void _disable_preemption(void);
@@ -674,9 +673,7 @@ struct DmaArena {
         memset(msaVa, 0, kMsaBytes);
         __asm__ volatile("dsb sy" ::: "memory");
 
-        if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-s4-p0");
         mapReservedChunk(kPool0Phys, kPool0Bytes);
-        if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-s4-p1");
         mapReservedChunk(kPool1Phys, kPool1Bytes);
         __asm__ volatile("dsb sy" ::: "memory");
 
@@ -790,23 +787,6 @@ struct DmaArena {
                 wifiLogfImpl(6, "dma-map: #%u pa=0x%llx live=%lluKiB", mc,
                              static_cast<unsigned long long>(c.pa + off),
                              static_cast<unsigned long long>(liveBytes >> 10));
-                if (&cheeseburger_bootlog_step) {
-                    switch (mc) {
-                    case 1u:    cheeseburger_bootlog_step("wifi-ce1-1"); break;
-                    case 10u:   cheeseburger_bootlog_step("wifi-ce1-10"); break;
-                    case 100u:  cheeseburger_bootlog_step("wifi-ce1-100"); break;
-                    case 511u:  cheeseburger_bootlog_step("wifi-ce1-end"); break;
-                    case 512u:  cheeseburger_bootlog_step("wifi-ce2-1"); break;
-                    case 575u:  cheeseburger_bootlog_step("wifi-ce5-1"); break;
-                    case 1086u: cheeseburger_bootlog_step("wifi-ce7-1"); break;
-                    case 1087u: cheeseburger_bootlog_step("wifi-ce8-1"); break;
-                    case 1214u: cheeseburger_bootlog_step("wifi-ce9-1"); break;
-                    case 1725u: cheeseburger_bootlog_step("wifi-ce10-1"); break;
-                    case 2236u: cheeseburger_bootlog_step("wifi-ce11-1"); break;
-                    case 2746u: cheeseburger_bootlog_step("wifi-rx-done"); break;
-                    default: break;
-                    }
-                }
             }
             return c.pa + off;
         }
@@ -997,7 +977,7 @@ static void traceWlfwQmi(const char *dir, const uint8_t *b, size_t len) {
     if (dir && dir[0] == 'r' && qt == 2u && mid == 0x22u && res == 0u) {
         if (gLastWlfwMode == 0u) {
             __atomic_store_n(&gWcnMmioActive, true, __ATOMIC_RELEASE);
-            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-wlfw-on");
+            wifiLogfImpl(6, "wlfw-mode: ON (WCN3990 MMIO active)");
         } else {
             __atomic_store_n(&gWcnMmioActive, false, __ATOMIC_RELEASE);
         }
@@ -1175,7 +1155,7 @@ static bool waitForDesktopReady(const CbModemStatus &ms) {
     PE_parse_boot_argn("cb-wifi-wait-max", &waitMax, sizeof(waitMax));
     if (waitMax < 10) waitMax = 10;
     if (waitMax > 300) waitMax = 300;
-    uint32_t settleSec = 60;
+    uint32_t settleSec = 10;
     PE_parse_boot_argn("cb-wifi-settle", &settleSec, sizeof(settleSec));
     if (settleSec > 180) settleSec = 180;
 
@@ -1296,7 +1276,6 @@ static void wifiWorkerThread(void *, wait_result_t) {
         return;
     }
     wifiLogfImpl(6, "stage 3 ok: MPSS booted glink_open=%u", ms.glink_open);
-    if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-s3-ok");
     if (maxStage < 4) return;
 
     // Stage 4: Map WCN3990 MMIO + zero-VM-impact reserved no-map WC DMA arena + optional CE SPIs
@@ -1326,7 +1305,6 @@ static void wifiWorkerThread(void *, wait_result_t) {
     }
     nw_wifi_irq_mode((useIrq && irqsAttached == kCeCount) ? 1 : 0);
     wifiLogfImpl(6, "stage 4 ok: mmio+dma ready irq_attached=%d", irqsAttached);
-    if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-s4-ok");
     if (maxStage < 5) return;
 
     // Stage 5: Configure SNOC + start Ath10kWifi
@@ -1353,7 +1331,6 @@ static void wifiWorkerThread(void *, wait_result_t) {
     nw_wifi_control_transport_set(&kCtlTransport);
 
     nw_wifi_set_platform(&gPlat);
-    if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-s5-in");
     int wrc = nw_wifi_start(&gPlat, &gBoard);
     cb_modem_get_status(&ms);
     updateDiag(6, wrc, railsMask, smmuSids, irqsAttached, ms);
@@ -1361,7 +1338,6 @@ static void wifiWorkerThread(void *, wait_result_t) {
         wifiLogfImpl(3, "stage 5 failed: nw_wifi_start rc=%d halted=%u", wrc, gHalted ? 1u : 0u);
         return;
     }
-    if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-s5-ok");
     wifiLogfImpl(6, "stage 5 ok: Ath10kWifi up, entering worker loop");
 
     // Stage 6: Steady-state worker loop with sheng-style 2 ms preemption fairness guard
@@ -1390,7 +1366,6 @@ static void wifiWorkerThread(void *, wait_result_t) {
                 ? st.mac : gBoardMac;
             gNetStarted = true;
             sheng_wifi_net_start(mac);
-            if (&cheeseburger_bootlog_step) cheeseburger_bootlog_step("wifi-net-ok");
             wifiLogfImpl(6, "WifiNet started en0 mac=%02x:%02x:%02x:%02x:%02x:%02x",
                          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
         }
