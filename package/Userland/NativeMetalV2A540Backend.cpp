@@ -663,6 +663,9 @@ struct NmV2Device {
     uint64_t lastSubmittedFence = 0;
     uint64_t lastCompletedFence = 0;
     uint64_t draw3dSubmitCount = 0;
+    uint64_t last3dTargetTokenId = 0;
+    uint64_t last3dTargetFence = 0;
+    uint32_t pxSampleCount = 0;
 
     NmV2TelemetrySnapshot telemetry{};
     uint64_t retiredCount = 0;
@@ -946,6 +949,29 @@ struct NmV2Device {
         return submitIbWordsLocked(3u, outFence);
     }
 
+    void flushAllGpuMappedResourcesLocked() {
+        for (auto &kv : resources) {
+            auto &r = kv.second;
+            if (!r.isViewOrHeapChild && r.gpuMapped && r.info.cpu_ptr && r.info.size_bytes > 0) {
+                sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
+                telemetry.cache_clean_calls++;
+                telemetry.cache_clean_bytes += r.info.size_bytes;
+            }
+        }
+    }
+
+    void invalidateGpuDirtyResourcesLocked() {
+        for (auto &kv : resources) {
+            auto &r = kv.second;
+            if (r.gpuDirty && r.info.cpu_ptr && r.info.size_bytes > 0) {
+                sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
+                r.gpuDirty = false;
+                telemetry.cache_invalidate_calls++;
+                telemetry.cache_invalidate_bytes += r.info.size_bytes;
+            }
+        }
+    }
+
     int32_t waitFenceLocked(uint64_t fence, uint64_t timeoutNs) {
         if (fence == 0 || fence <= lastCompletedFence) return NM_V2_OK;
         if (hwLost || !conn) {
@@ -962,6 +988,27 @@ struct NmV2Device {
             return NM_V2_ERR_BACKEND;
         }
         lastCompletedFence = std::max(lastCompletedFence, fence);
+        invalidateGpuDirtyResourcesLocked();
+        if (last3dTargetTokenId != 0 && fence >= last3dTargetFence && pxSampleCount < 8u) {
+            auto it = resources.find(last3dTargetTokenId);
+            if (it != resources.end() && it->second.info.cpu_ptr && it->second.info.size_bytes >= 16ULL) {
+                const auto *words = static_cast<const uint32_t *>(it->second.info.cpu_ptr);
+                const size_t nWords = static_cast<size_t>(it->second.info.size_bytes / 4ULL);
+                const size_t step = std::max<size_t>(1, nWords / 1024);
+                uint32_t nz = 0, rgbNz = 0;
+                for (size_t i = 0; i < nWords; i += step) {
+                    const uint32_t px = words[i];
+                    if (px != 0u) nz++;
+                    if ((px & 0x00ffffffu) != 0u) rgbNz++;
+                }
+                const uint32_t p0 = words[0];
+                const uint32_t pm = words[nWords / 2];
+                sendTelemetry(5, "NMV2 PX f=%llu nz=%u rgb=%u p0=%08x pm=%08x",
+                              static_cast<unsigned long long>(fence), nz, rgbNz, p0, pm);
+                pxSampleCount++;
+            }
+            last3dTargetTokenId = 0;
+        }
         telemetry.completed_count++;
         telemetry.last_complete_ns = nowUptimeNs();
         return NM_V2_OK;
@@ -1161,14 +1208,15 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
         w.pkt4(REG_A5XX_RB_MRT_BUF_INFO(i), 5);
         w.u32(A5XX_RB_MRT_BUF_INFO_COLOR_FORMAT(rbf.fmt) |
               A5XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(TILE5_LINEAR) |
-              A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(rbf.swap));
+              A5XX_RB_MRT_BUF_INFO_COLOR_SWAP(rbf.swap) |
+              cond(rbf.srgb, A5XX_RB_MRT_BUF_INFO_COLOR_SRGB));
         w.u32(A5XX_RB_MRT_PITCH(stride));
         w.u32(A5XX_RB_MRT_ARRAY_PITCH(arrayPitch));
         w.u64(rec.info.gpu_va);
 
         w.reg1(REG_A5XX_SP_FS_MRT_REG(i),
                A5XX_SP_FS_MRT_REG_COLOR_FORMAT(rbf.fmt) |
-               cond(rbf.srgb, A5XX_SP_FS_MRT_REG_COLOR_SINT));
+               cond(rbf.srgb, A5XX_SP_FS_MRT_REG_COLOR_SRGB));
 
         w.pkt4(REG_A5XX_RB_MRT_FLAG_BUFFER_ADDR(i), 3);
         w.u32(0);
@@ -1555,7 +1603,8 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
         w.u32(static_cast<uint32_t>(fsVa >> 32));
     }
 
-    // 13. VFD_CONTROL_1..5 (vertex_id / instance_id)
+    // 13. VFD_CONTROL_0..5 (reset VTXCNT=0 for vertex_id-only pipelines, then vertex_id / instance_id)
+    w.reg1(REG_A5XX_VFD_CONTROL_0, 0);
     w.pkt4(REG_A5XX_VFD_CONTROL_1, 5);
     w.u32(A5XX_VFD_CONTROL_1_REGID4VTX(d.vfd_vertex_regid & 0xffu) |
           A5XX_VFD_CONTROL_1_REGID4INST(d.vfd_instance_regid & 0xffu) | 0xfc0000u);
@@ -2184,7 +2233,7 @@ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev) {
     dev->info.chip_id = dinfo.chip_id ? dinfo.chip_id : kA540ChipId;
     dev->info.gmem_bytes = kA540GmemBytes;
     dev->info.gpu_core_count = kA540SpCores;
-    dev->info.owned_coherent = 1u;
+    dev->info.owned_coherent = 0u;
     dev->info.va_start = dinfo.va_start;
     dev->info.va_size = dinfo.va_size;
     dev->info.max_bo_bytes = params.max_bo_bytes ? params.max_bo_bytes : (16ULL << 20);
@@ -2604,6 +2653,9 @@ int32_t nm_v2_resource_prepare_cpu_read(NmV2Device *dev, uint64_t token_id,
     if (it != dev->resources.end()) {
         if (it->second.gpuDirty && dev->lastSubmittedFence > dev->lastCompletedFence) {
             dev->waitFenceLocked(dev->lastSubmittedFence, 2000000000ULL);
+        }
+        if (it->second.info.cpu_ptr && it->second.info.size_bytes > 0) {
+            sys_dcache_flush(it->second.info.cpu_ptr, static_cast<size_t>(it->second.info.size_bytes));
         }
         it->second.gpuDirty = false;
         dev->telemetry.cache_invalidate_calls++;
@@ -3635,6 +3687,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t emitted3dDraws = 0;
     uint32_t emittedIbWords = 0;
     uint32_t lastRtW = 0, lastRtH = 0;
+    uint64_t lastRtTokenId = 0;
 
     if (!dev->hwLost && dev->conn && dev->ibBo.cpuPtr && batch->drawOps > 0) {
         Pm4Writer w(dev->ibBo.cpuPtr, kIbBoBytes);
@@ -3746,6 +3799,9 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     if (inValidPass) {
                         lastRtW = curPass.render_width;
                         lastRtH = curPass.render_height;
+                        if (curPass.color_count > 0 && curPass.colors[0].token_id) {
+                            lastRtTokenId = curPass.colors[0].token_id;
+                        }
                         curViewport = {};
                         curViewport.width = static_cast<float>(curPass.render_width);
                         curViewport.height = static_cast<float>(curPass.render_height);
@@ -3895,8 +3951,13 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
     uint64_t fence = 0;
     if (emittedIbWords > 0) {
+        dev->flushAllGpuMappedResourcesLocked();
         if (!dev->submitIbWordsLocked(emittedIbWords, fence)) {
             return NM_V2_ERR_BACKEND;
+        }
+        if (lastRtTokenId != 0) {
+            dev->last3dTargetTokenId = lastRtTokenId;
+            dev->last3dTargetFence = fence;
         }
         dev->draw3dSubmitCount++;
         if (dev->draw3dSubmitCount <= 8 || (dev->draw3dSubmitCount & 255ULL) == 0) {
