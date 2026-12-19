@@ -3896,11 +3896,151 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 extraUboDirty[1] = false;
             }
             for (const auto &gc : pendingConsts) {
+                if (dev->draw3dSubmitCount == 0 && diagConstUploads < 8u) {
+                    const uint32_t d0 = gc.dwords.size() > 0 ? gc.dwords[0] : 0u;
+                    const uint32_t d1 = gc.dwords.size() > 1 ? gc.dwords[1] : 0u;
+                    const uint32_t d2 = gc.dwords.size() > 2 ? gc.dwords[2] : 0u;
+                    const uint32_t d3 = gc.dwords.size() > 3 ? gc.dwords[3] : 0u;
+                    dev->sendTelemetry(41, "P_C%u s=%u o=%u n=%zu %08x,%08x,%08x,%08x",
+                                       diagConstUploads, gc.stage, gc.dstOffVec4s,
+                                       gc.dwords.size(), d0, d1, d2, d3);
+                }
                 emitGraphicsConstA540(w, gc);
                 diagConstUploads++;
             }
             pendingConsts.clear();
             return !w.overflow;
+        };
+
+        auto probeDraw0 = [&](uint32_t di, uint32_t prim, uint32_t cnt, bool isIdx,
+                              uint32_t i0, uint32_t i1, uint32_t i2) {
+            if (dev->draw3dSubmitCount != 0 || di >= 3u) return;
+            const auto &d = curPipeline.desc;
+            const uint32_t o0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_out_reg[0] : d.vs_out_reg[0];
+            const uint32_t o1 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_out_reg[1] : d.vs_out_reg[1];
+            const uint32_t d0 = curPipeline.hasLinkageExt ? curPipeline.linkageExt.vs_vpc_dst[0] : d.vs_vpc_dst[0];
+            const uint32_t vm = curPipeline.hasLinkageExt ? curPipeline.linkageExt.varmask[0] : 0u;
+            const uint32_t ij0 = curPipeline.hasLinkageExt ? (curPipeline.linkageExt.fs_ij_regid[0] & 0xffu)
+                                                           : (d.ps_ij_persp_pixel_regid & 0xffu);
+            const uint32_t po = curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0
+                                    ? (curPipeline.mrtExt.mrts[0].ps_output_regid & 0xffu)
+                                    : (d.ps_output_regid & 0xffu);
+            dev->sendTelemetry(42, "P_D%u pr=%u n=%u ix=%u %u,%u,%u vp=%.0f,%.0f,%.0f,%.0f",
+                               di, prim, cnt, isIdx ? 1u : 0u, i0, i1, i2,
+                               curViewport.origin_x, curViewport.origin_y,
+                               curViewport.width, curViewport.height);
+            dev->sendTelemetry(43, "P_P%u vo=%u vs=%u pl=%u np=%u po=%x ij=%x cu=%u cw=%u bl=%u",
+                               di, d.vs_out_count, d.vpc_stride, d.pos_loc, d.num_nonpos_var,
+                               po, ij0, d.cull_mode, d.front_facing_cw, d.blend_enable);
+            dev->sendTelemetry(44, "P_L%u o0=%08x o1=%08x d0=%08x vm=%08x", di, o0, o1, d0, vm);
+            if (di != 0u) return;
+
+            // Probe vertex attributes + first 2 dwords/floats
+            for (uint32_t ai = 0; ai < curVertex.attrCount && ai < 4u; ++ai) {
+                const auto &at = curVertex.attrs[ai];
+                uint32_t v0 = 0, v1 = 0;
+                float f0 = 0.f, f1 = 0.f;
+                uint32_t stride = 0;
+                if (at.buffer_index < curVertex.bindingCount && at.buffer_index < 8u) {
+                    const auto &bi = curVertex.bindings[at.buffer_index];
+                    stride = bi.stride;
+                    auto vit = dev->resources.find(bi.token_id);
+                    const uint64_t off = bi.offset + at.offset;
+                    if (vit != dev->resources.end() && vit->second.info.cpu_ptr &&
+                        off + 8ULL <= vit->second.info.size_bytes) {
+                        const auto *p = reinterpret_cast<const uint32_t *>(
+                            static_cast<const uint8_t *>(vit->second.info.cpu_ptr) + off);
+                        v0 = p[0]; v1 = p[1];
+                        std::memcpy(&f0, &v0, 4); std::memcpy(&f1, &v1, 4);
+                    }
+                }
+                dev->sendTelemetry(45, "P_V%u r=%x f=%u st=%u o=%u %08x,%08x (%.1f,%.1f)",
+                                   ai, at.dst_regid & 0xffu, at.vertex_format, stride, at.offset,
+                                   v0, v1, f0, f1);
+            }
+
+            // Helper to read CPU memory by GPU VA
+            auto findByVa = [&](uint64_t va, const uint8_t **outPtr, uint64_t *outAvail,
+                                uint32_t *outFmt, uint32_t *outStride, uint32_t *outW, uint32_t *outH) -> bool {
+                if (!va) return false;
+                for (const auto &kv : dev->resources) {
+                    const auto &r = kv.second;
+                    if (r.gpuMapped && r.info.cpu_ptr && r.info.gpu_va &&
+                        va >= r.info.gpu_va && va < r.info.gpu_va + r.info.size_bytes) {
+                        const uint64_t delta = va - r.info.gpu_va;
+                        if (outPtr) *outPtr = static_cast<const uint8_t *>(r.info.cpu_ptr) + delta;
+                        if (outAvail) *outAvail = r.info.size_bytes - delta;
+                        if (outFmt) *outFmt = r.pixelFormat;
+                        if (outStride) *outStride = r.info.stride_bytes;
+                        if (outW) *outW = static_cast<uint32_t>(r.info.size_bytes);
+                        if (outH) *outH = r.info.stride_bytes;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            // Probe FS textures, samplers, and VS/FS UBOs
+            const RecordedBindless &fsBl = (curBindless[1].poolId != 0) ? curBindless[1] : curBindless[0];
+            auto probePool = [&](const RecordedBindless &bl, uint32_t stg) {
+                if (!bl.poolId) return;
+                auto pit = dev->resources.find(bl.poolId);
+                if (pit == dev->resources.end() || !pit->second.info.cpu_ptr ||
+                    bl.poolOffset >= pit->second.info.size_bytes) return;
+                const uint64_t avail = pit->second.info.size_bytes - bl.poolOffset;
+                const uint64_t sliceBytes = bl.poolSliceBytes ? std::min<uint64_t>(bl.poolSliceBytes, avail) : avail;
+                const uint32_t slotCount = static_cast<uint32_t>(std::min<uint64_t>(sliceBytes / 64ULL, 200ULL));
+                const auto *slots = reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(pit->second.info.cpu_ptr) + bl.poolOffset);
+                if (stg == 1u) {
+                    for (uint32_t t = 0; t < 4u && (NM_A740_SLOT_TEXTURE_BASE + t) < slotCount; ++t) {
+                        const uint32_t *td = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
+                        if (td[15] != kA540DescMagicTex) continue;
+                        const uint64_t tva = static_cast<uint64_t>(td[12]) | (static_cast<uint64_t>(td[13]) << 32);
+                        dev->sendTelemetry(46, "P_T%u d0=%08x d1=%08x d2=%08x va=%llx",
+                                           t, td[0], td[1], td[2], static_cast<unsigned long long>(tva));
+                        const uint8_t *tp = nullptr;
+                        uint64_t tav = 0;
+                        uint32_t tfmt = 0, tst = 0, tw = 0, th = 0;
+                        if (findByVa(tva, &tp, &tav, &tfmt, &tst, &tw, &th) && tav >= 4ULL) {
+                            const uint32_t p0 = *reinterpret_cast<const uint32_t *>(tp);
+                            const uint32_t pm = *reinterpret_cast<const uint32_t *>(tp + ((tav / 2ULL) & ~3ULL));
+                            uint32_t nz = 0;
+                            const uint64_t step = std::max<uint64_t>(4ULL, (tav / 256ULL) & ~3ULL);
+                            for (uint64_t off = 0; off + 4ULL <= tav && nz < 256u; off += step) {
+                                if (*reinterpret_cast<const uint32_t *>(tp + off) != 0u) nz++;
+                            }
+                            dev->sendTelemetry(47, "P_TP%u %ux%u f=%u nz=%u p0=%08x pm=%08x",
+                                               t, tw, th, tfmt, nz, p0, pm);
+                        }
+                    }
+                    for (uint32_t s = 0; s < 3u && (NM_A740_SLOT_SAMPLER_BASE + s) < slotCount; ++s) {
+                        const uint32_t *sd = slots + (NM_A740_SLOT_SAMPLER_BASE + s) * 16u;
+                        if (sd[15] != kA540DescMagicSamp && (NM_A740_SLOT_INLINE_SAMP_BASE + s) < slotCount) {
+                            sd = slots + (NM_A740_SLOT_INLINE_SAMP_BASE + s) * 16u;
+                        }
+                        if (sd[15] == kA540DescMagicSamp) {
+                            dev->sendTelemetry(48, "P_S%u %08x %08x %08x", s, sd[0], sd[1], sd[2]);
+                        }
+                    }
+                }
+                for (uint32_t b = 0; b < 4u && (NM_A740_SLOT_BUFFER_BASE + b) < slotCount; ++b) {
+                    const uint32_t *bd = slots + (NM_A740_SLOT_BUFFER_BASE + b) * 16u;
+                    if (bd[15] != kA540DescMagicUbo) continue;
+                    const uint64_t bva = static_cast<uint64_t>(bd[0]) | (static_cast<uint64_t>(bd[1]) << 32);
+                    const uint8_t *bp = nullptr;
+                    uint64_t bav = 0;
+                    uint32_t u0 = 0, u1 = 0;
+                    if (findByVa(bva, &bp, &bav, nullptr, nullptr, nullptr, nullptr) && bav >= 8ULL) {
+                        u0 = reinterpret_cast<const uint32_t *>(bp)[0];
+                        u1 = reinterpret_cast<const uint32_t *>(bp)[1];
+                    }
+                    dev->sendTelemetry(49, "P_U%u.%u va=%llx %08x,%08x",
+                                       stg, b, static_cast<unsigned long long>(bva), u0, u1);
+                }
+            };
+            probePool(curBindless[0], 0u);
+            probePool(fsBl, 1u);
         };
 
         for (const auto &op : batch->ops) {
@@ -4010,6 +4150,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 }
                 case BatchOpKind::DrawPrimitives: {
                     if (op.arg2 == 0 || !flushDrawState()) break;
+                    probeDraw0(emitted3dDraws, op.arg0, op.arg2, false, op.arg1, 0u, 0u);
                     w.reg1(REG_A5XX_VFD_INDEX_OFFSET, op.arg1);
                     w.reg1(REG_A5XX_VFD_INSTANCE_START_OFFSET, op.arg4);
                     w.reg1(REG_A5XX_PC_RESTART_INDEX, 0xffffffffu);
@@ -4032,6 +4173,23 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         !idxIt->second.info.gpu_va) break;
 
                     const bool isU32 = (op.arg1 == NM_INDEX_TYPE_UINT32);
+                    if (dev->draw3dSubmitCount == 0 && emitted3dDraws < 3u) {
+                        uint32_t i0 = 0, i1 = 0, i2 = 0;
+                        if (idxIt->second.info.cpu_ptr && op.srcOffset < idxIt->second.info.size_bytes) {
+                            const uint8_t *ip = static_cast<const uint8_t *>(idxIt->second.info.cpu_ptr) + op.srcOffset;
+                            const uint64_t iav = idxIt->second.info.size_bytes - op.srcOffset;
+                            if (isU32 && iav >= 12ULL) {
+                                i0 = reinterpret_cast<const uint32_t *>(ip)[0];
+                                i1 = reinterpret_cast<const uint32_t *>(ip)[1];
+                                i2 = reinterpret_cast<const uint32_t *>(ip)[2];
+                            } else if (!isU32 && iav >= 6ULL) {
+                                i0 = reinterpret_cast<const uint16_t *>(ip)[0];
+                                i1 = reinterpret_cast<const uint16_t *>(ip)[1];
+                                i2 = reinterpret_cast<const uint16_t *>(ip)[2];
+                            }
+                        }
+                        probeDraw0(emitted3dDraws, op.arg0, op.arg2, true, i0, i1, i2);
+                    }
                     const uint64_t idxVa = idxIt->second.info.gpu_va + op.srcOffset;
                     const uint32_t restartVal =
                         (op.arg5 & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX)
@@ -4081,6 +4239,24 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
     uint64_t fence = 0;
     if (emittedIbWords > 0) {
+        if (dev->draw3dSubmitCount == 0 && lastRtTokenId != 0) {
+            auto rtit = dev->resources.find(lastRtTokenId);
+            if (rtit != dev->resources.end() && rtit->second.info.cpu_ptr && rtit->second.info.size_bytes >= 4ULL) {
+                const auto &rr = rtit->second;
+                const uint8_t *rp = static_cast<const uint8_t *>(rr.info.cpu_ptr);
+                const uint64_t sz = rr.info.size_bytes;
+                const uint32_t p0 = *reinterpret_cast<const uint32_t *>(rp);
+                const uint32_t pm = *reinterpret_cast<const uint32_t *>(rp + ((sz / 2ULL) & ~3ULL));
+                uint32_t nz = 0;
+                const uint64_t step = std::max<uint64_t>(4ULL, (sz / 1024ULL) & ~3ULL);
+                for (uint64_t off = 0; off + 4ULL <= sz && nz < 1024u; off += step) {
+                    if (*reinterpret_cast<const uint32_t *>(rp + off) != 0u) nz++;
+                }
+                dev->sendTelemetry(40, "P_RT f=%u st=%u va=%llx pre=%08x/%08x nz=%u",
+                                   rr.pixelFormat, rr.info.stride_bytes,
+                                   static_cast<unsigned long long>(rr.info.gpu_va), p0, pm, nz);
+            }
+        }
         dev->flushAllGpuMappedResourcesLocked();
         if (!dev->submitIbWordsLocked(emittedIbWords, fence)) {
             return NM_V2_ERR_BACKEND;
