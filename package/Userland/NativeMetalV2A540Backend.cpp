@@ -106,7 +106,7 @@ static inline uint32_t pm4OddParity(uint32_t v) {
 static inline uint32_t pm4Type4Header(uint32_t reg, uint32_t count) {
     const uint32_t cnt = count & 0x7fu;
     const uint32_t r = reg & 0x3ffffu;
-    return (4u << 28) | (pm4OddParity(cnt) << 27) | (cnt << 19) | (pm4OddParity(r) << 18) | r;
+    return (4u << 28) | (pm4OddParity(r) << 27) | (r << 8) | (pm4OddParity(cnt) << 7) | cnt;
 }
 
 static inline uint32_t pm4Type7Header(uint32_t opcode, uint32_t count) {
@@ -175,7 +175,7 @@ struct Pm4Writer {
     void eventWrite(enum vgt_event_type evt, bool ts = false, uint64_t addr = 0, uint32_t data = 0) {
         if (ts) {
             pkt7(CP_EVENT_WRITE, 4);
-            u32(CP_EVENT_WRITE_0_EVENT(evt) | CP_EVENT_WRITE_0_TIMESTAMP);
+            u32(CP_EVENT_WRITE_0_EVENT(evt));
             u64(addr);
             u32(data);
         } else {
