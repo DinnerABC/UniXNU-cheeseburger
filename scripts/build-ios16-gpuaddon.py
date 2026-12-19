@@ -292,6 +292,7 @@ def main() -> int:
             "-fno-exceptions",
             "-fno-rtti",
             "-DNATIVE540_TARGET_METAL=1",
+            "-DNATIVE540_IOS16_ADAPTER=1",
             "-I",
             str(DEVICE / "package/BoardRuntime"),
             "-I",

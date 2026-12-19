@@ -68,7 +68,7 @@ void marker(unsigned port, unsigned value) {
 void desktopUncaughtHandler(NSException *exception) {
     NSString *reason = exception.reason ?: exception.name;
     const char *msg = reason.UTF8String ?: "unknown";
-    sendMeta(1, "UNC16 %.52s", msg);
+    sendMeta(1, "MA UNC16 %.48s", msg);
     consoleLine("P21PLUGIN16 uncaught %.52s", msg);
 }
 
@@ -90,9 +90,15 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
     if (attempted.exchange(true)) return nil;
     marker(port, 0x100);
 
+    io_connect_t telemetry = 0;
+    if (IOServiceOpen((io_service_t)port, mach_task_self(), 0x4148u, &telemetry) == KERN_SUCCESS && telemetry) {
+        gDesktopConn = telemetry;
+    }
+
     Dl_info selfInfo{};
     if (!dladdr((void *)(uintptr_t)&desktopUncaughtHandler, &selfInfo) || !selfInfo.dli_fname) {
         marker(port, 0x10f);
+        sendMeta(1, "MA D16 dladdr failed");
         consoleLine("P21PLUGIN16 dladdr failed");
         return nil;
     }
@@ -107,6 +113,7 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
     if (!handle) {
         const char *err = dlerror();
         marker(port, 0x10e);
+        sendMeta(1, "MA D16 dlopen %.44s", err ? err : "unknown");
         consoleLine("P21PLUGIN16 dlopen failed: %.120s", err ? err : "unknown");
         return nil;
     }
@@ -120,24 +127,25 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
         dlsym(handle, "_Z20CBMetalSetReportSendPFvPKcEPv"));
     if (!createBackend) {
         marker(port, 0x10d);
+        sendMeta(1, "MA D16 missing CBMetalCreateNativeDevice");
         consoleLine("P21PLUGIN16 missing CBMetalCreateNativeDevice symbol");
         return nil;
     }
 
     NSSetUncaughtExceptionHandler(desktopUncaughtHandler);
-    NSError *error = nil;
-    id backend = createBackend(port, &error);
-    if (lastConn) gDesktopConn = lastConn();
     auto reportSink = [](const char *text) {
-        sendMeta(13, "%.60s", text ? text : "");
+        sendMeta(13, "MA UNK %.54s", text ? text : "");
     };
     CBMetalSetReportSend(reportSink, (void *)(uintptr_t)gDesktopConn);
     if (setReportSend) setReportSend(reportSink, (void *)(uintptr_t)gDesktopConn);
 
+    NSError *error = nil;
+    id backend = createBackend(port, &error);
+    if (!gDesktopConn && lastConn) gDesktopConn = lastConn();
     if (!backend) {
         marker(port, 0x10c);
         const char *why = error.localizedDescription.UTF8String ?: "unknown";
-        sendMeta(1, "B16 %.54s", why);
+        sendMeta(1, "MA B16 e%x %.44s", error ? (unsigned)error.code : 0u, why);
         consoleLine("P21PLUGIN16 stage=desktop-backend e%x %.80s",
                     error ? (unsigned)error.code : 0u, why);
         return nil;
@@ -148,7 +156,7 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
     if (!device) {
         marker(port, 0x10b);
         const char *why = error.localizedDescription.UTF8String ?: "unknown";
-        sendMeta(1, "A16 %.54s", why);
+        sendMeta(1, "MA A16 e%x %.44s", error ? (unsigned)error.code : 0u, why);
         consoleLine("P21PLUGIN16 stage=desktop-adapter e%x %.80s",
                     error ? (unsigned)error.code : 0u, why);
         return nil;
@@ -156,7 +164,7 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
     marker(port, 0x102);
     consoleLine("P21PLUGIN16 stage=desktop-device pid=%d", (int)getpid());
     if (selfInfo.dli_fbase) {
-        sendMeta(2, "MA16 PBASE %llx", (unsigned long long)(uintptr_t)selfInfo.dli_fbase);
+        sendMeta(2, "MA PBASE %llx", (unsigned long long)(uintptr_t)selfInfo.dli_fbase);
     }
     return device;
 }
@@ -170,7 +178,7 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
             return [self createDesktopDevice16:port];
         } @catch (NSException *exception) {
             const char *msg = (exception.reason ?: exception.name).UTF8String ?: "unknown";
-            sendMeta(1, "EXC16 %.52s", msg);
+            sendMeta(1, "MA EXC16 %.48s", msg);
             consoleLine("P21PLUGIN16 stage=desktop-exception %.80s", msg);
             return nil;
         }

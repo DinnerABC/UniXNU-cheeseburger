@@ -7,11 +7,15 @@
 static NSMethodSignature *adapterSignatureFallback(id self,SEL _cmd,SEL selector) {
     (void)_cmd;
     if(NSMethodSignature *signature=[(id)class_getSuperclass(object_getClass(self)) instanceMethodSignatureForSelector:selector])return signature;
-    return [NSMethodSignature signatureWithObjCTypes:"v@:"];
+    return [NSMethodSignature signatureWithObjCTypes:"q@:"];
 }
 static void adapterForwardFallback(id self,SEL _cmd,NSInvocation *invocation) {
     (void)self;(void)_cmd;
     CBMetalRecordUnknownSelectorName(sel_getName(invocation.selector));
+    if(invocation.methodSignature.methodReturnLength>0){
+        uint64_t zero[4]={0,0,0,0};
+        if(invocation.methodSignature.methodReturnLength<=sizeof(zero))[invocation setReturnValue:zero];
+    }
 }
 #import "NativeMetal540Objects.h"
 #import <objc/runtime.h>
@@ -48,6 +52,10 @@ char contextKey;
 Class adapterClass=nullptr;
 std::mutex classLock;
 }
+#ifdef NATIVE540_IOS16_ADAPTER
+#define Native540AdapterContext Native540AdapterContext16
+#define Native540AdapterMethods Native540AdapterMethods16
+#endif
 @interface Native540AdapterContext : NSObject { @public Native540Device *backend;bool desktop;Limits limits;bool featuresInitialized;io_service_t service;uint64_t registryID; }
 @end
 @implementation Native540AdapterContext
@@ -132,7 +140,7 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
 @end
 @implementation Native540AdapterMethods
 - (NSUInteger)featureProfile{return NSUIntegerMax;}
-- (const Limits *)limits{return &context(self)->limits;}
+- (const Limits *)limits{static const Limits zero{};auto c=context(self);return c?&c->limits:&zero;}
 - (void)initLimits {
     auto c=context(self);if(!c)return;
     Limits v{};v.maxFramebufferStorageBits=32;v.maxColorAttachments=1;
@@ -154,8 +162,8 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
     ((void(*)(id,SEL))imp)(self,@selector(initFeatureQueries));
 }
 - (NSString*)name{return @"Adreno 540 (bounded native backend)";}
-- (uint64_t)registryID{return context(self)->registryID;}
-- (uint32_t)acceleratorPort{return context(self)->service;}
+- (uint64_t)registryID{auto c=context(self);return c?c->registryID:0;}
+- (uint32_t)acceleratorPort{auto c=context(self);return c?c->service:0;}
 - (BOOL)hasUnifiedMemory{return YES;}
 - (BOOL)isHeadless{return NO;}
 - (BOOL)isRemovable{return NO;}
@@ -163,56 +171,56 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
 - (uint64_t)recommendedMaxWorkingSetSize{return 2ull<<30;}
 - (BOOL)supportsSampleCount:(NSUInteger)count{return count==1;}
 - (id)newBufferWithBytes:(const void*)bytes length:(NSUInteger)n options:(MTLResourceOptions)o {
-    if(!bytes||!n||n>[self maxBufferLength])return nil;
-    return [context(self)->backend newBufferWithBytes:bytes length:n options:o];
+    auto c=context(self);if(!c||!c->backend||!bytes||!n||n>[self maxBufferLength])return nil;
+    return [c->backend newBufferWithBytes:bytes length:n options:o];
 }
-- (NSUInteger)maxBufferLength{return context(self)->desktop?16u*1024*1024:16384;}
-- (NSUInteger)currentAllocatedSize{return [context(self)->backend currentAllocatedSize];}
+- (NSUInteger)maxBufferLength{auto c=context(self);return (c&&c->desktop)?16u*1024*1024:16384;}
+- (NSUInteger)currentAllocatedSize{auto c=context(self);return (c&&c->backend)?[c->backend currentAllocatedSize]:0;}
 - (MTLSize)maxThreadsPerThreadgroup{return MTLSizeMake(64,1,1);}
 - (NSUInteger)maxThreadgroupMemoryLength{return 0;}
 - (BOOL)supportsFamily:(NSInteger)family{(void)family;return NO;}
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)set{(void)set;return NO;}
-- (id)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o{return n<=[self maxBufferLength]?[context(self)->backend newBufferWithLength:n options:o]:nil;}
-- (id)newTextureWithDescriptor:(MTLTextureDescriptor*)d{return [context(self)->backend newTextureWithDescriptor:d];}
-- (id)newTextureWithDescriptor:(MTLTextureDescriptor*)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p{return [context(self)->backend newTextureWithDescriptor:d iosurface:s plane:p];}
-- (id)newLibraryWithData:(dispatch_data_t)d error:(NSError**)e{return [context(self)->backend newLibraryWithData:d error:e];}
-- (id)newLibraryWithFile:(NSString*)p error:(NSError**)e{return [context(self)->backend newLibraryWithFile:p error:e];}
-- (id)newLibraryWithURL:(NSURL*)u error:(NSError**)e{return [context(self)->backend newLibraryWithURL:u error:e];}
-- (id)newDefaultLibrary{return [context(self)->backend newDefaultLibrary];}
-- (id)newDefaultLibraryWithBundle:(NSBundle*)b error:(NSError**)e{return [context(self)->backend newDefaultLibraryWithBundle:b error:e];}
-- (id)newLibraryWithSource:(NSString*)s options:(MTLCompileOptions*)o error:(NSError**)e{return [context(self)->backend newLibraryWithSource:s options:o error:e];}
+- (id)newBufferWithLength:(NSUInteger)n options:(MTLResourceOptions)o{auto c=context(self);return (c&&c->backend&&n<=[self maxBufferLength])?[c->backend newBufferWithLength:n options:o]:nil;}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor*)d{auto c=context(self);return (c&&c->backend)?[c->backend newTextureWithDescriptor:d]:nil;}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor*)d iosurface:(IOSurfaceRef)s plane:(NSUInteger)p{auto c=context(self);return (c&&c->backend)?[c->backend newTextureWithDescriptor:d iosurface:s plane:p]:nil;}
+- (id)newLibraryWithData:(dispatch_data_t)d error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newLibraryWithData:d error:e]:nil;}
+- (id)newLibraryWithFile:(NSString*)p error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newLibraryWithFile:p error:e]:nil;}
+- (id)newLibraryWithURL:(NSURL*)u error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newLibraryWithURL:u error:e]:nil;}
+- (id)newDefaultLibrary{auto c=context(self);return (c&&c->backend)?[c->backend newDefaultLibrary]:nil;}
+- (id)newDefaultLibraryWithBundle:(NSBundle*)b error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newDefaultLibraryWithBundle:b error:e]:nil;}
+- (id)newLibraryWithSource:(NSString*)s options:(MTLCompileOptions*)o error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newLibraryWithSource:s options:o error:e]:nil;}
 - (void)newLibraryWithSource:(NSString*)s options:(MTLCompileOptions*)o completionHandler:(void (^)(id,NSError*))h {
-    if(!h)return;id owner=self;[context(self)->backend newLibraryWithSource:s options:o completionHandler:^(Native540Library *p,NSError *e){(void)owner;h(p,e);}];
+    auto c=context(self);if(!h)return;if(!c||!c->backend){h(nil,nil);return;}id owner=self;[c->backend newLibraryWithSource:s options:o completionHandler:^(Native540Library *p,NSError *e){(void)owner;h(p,e);}];
 }
-- (id)newComputePipelineStateWithFunction:(id)f error:(NSError**)e{return [context(self)->backend newComputePipelineStateWithFunction:f error:e];}
-- (id)newComputePipelineStateWithFunction:(id)f options:(MTLPipelineOption)o reflection:(MTLComputePipelineReflection**)r error:(NSError**)e{return [context(self)->backend newComputePipelineStateWithFunction:f options:o reflection:r error:e];}
-- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)d options:(MTLPipelineOption)o reflection:(MTLComputePipelineReflection**)r error:(NSError**)e{return [context(self)->backend newComputePipelineStateWithDescriptor:d options:o reflection:r error:e];}
+- (id)newComputePipelineStateWithFunction:(id)f error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newComputePipelineStateWithFunction:f error:e]:nil;}
+- (id)newComputePipelineStateWithFunction:(id)f options:(MTLPipelineOption)o reflection:(MTLComputePipelineReflection**)r error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newComputePipelineStateWithFunction:f options:o reflection:r error:e]:nil;}
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)d options:(MTLPipelineOption)o reflection:(MTLComputePipelineReflection**)r error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newComputePipelineStateWithDescriptor:d options:o reflection:r error:e]:nil;}
 - (void)newComputePipelineStateWithFunction:(id)f completionHandler:(void (^)(id,NSError*))h {
-    if(!h)return;id owner=self;[context(self)->backend newComputePipelineStateWithFunction:f completionHandler:^(Native540ComputePipeline *p,NSError *e){(void)owner;h(p,e);}];
+    auto c=context(self);if(!h)return;if(!c||!c->backend){h(nil,nil);return;}id owner=self;[c->backend newComputePipelineStateWithFunction:f completionHandler:^(Native540ComputePipeline *p,NSError *e){(void)owner;h(p,e);}];
 }
 - (void)newComputePipelineStateWithFunction:(id)f options:(MTLPipelineOption)o completionHandler:(void (^)(id,MTLComputePipelineReflection*,NSError*))h {
-    if(!h)return;id owner=self;[context(self)->backend newComputePipelineStateWithFunction:f options:o completionHandler:^(Native540ComputePipeline *p,MTLComputePipelineReflection *r,NSError *e){(void)owner;h(p,r,e);}];
+    auto c=context(self);if(!h)return;if(!c||!c->backend){h(nil,nil,nil);return;}id owner=self;[c->backend newComputePipelineStateWithFunction:f options:o completionHandler:^(Native540ComputePipeline *p,MTLComputePipelineReflection *r,NSError *e){(void)owner;h(p,r,e);}];
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor*)d options:(MTLPipelineOption)o completionHandler:(void (^)(id,MTLComputePipelineReflection*,NSError*))h {
-    if(!h)return;id owner=self;[context(self)->backend newComputePipelineStateWithDescriptor:d options:o completionHandler:^(Native540ComputePipeline *p,MTLComputePipelineReflection *r,NSError *e){(void)owner;h(p,r,e);}];
+    auto c=context(self);if(!h)return;if(!c||!c->backend){h(nil,nil,nil);return;}id owner=self;[c->backend newComputePipelineStateWithDescriptor:d options:o completionHandler:^(Native540ComputePipeline *p,MTLComputePipelineReflection *r,NSError *e){(void)owner;h(p,r,e);}];
 }
-- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d error:(NSError**)e{return [context(self)->backend newRenderPipelineStateWithDescriptor:d error:e];}
-- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d options:(MTLPipelineOption)o reflection:(MTLRenderPipelineReflection**)r error:(NSError**)e{return [context(self)->backend newRenderPipelineStateWithDescriptor:d options:o reflection:r error:e];}
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newRenderPipelineStateWithDescriptor:d error:e]:nil;}
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d options:(MTLPipelineOption)o reflection:(MTLRenderPipelineReflection**)r error:(NSError**)e{auto c=context(self);return (c&&c->backend)?[c->backend newRenderPipelineStateWithDescriptor:d options:o reflection:r error:e]:nil;}
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d completionHandler:(void (^)(id,NSError*))h {
-    if(!h)return;id owner=self;[context(self)->backend newRenderPipelineStateWithDescriptor:d completionHandler:^(Native540RenderPipeline *p,NSError *e){(void)owner;h(p,e);}];
+    auto c=context(self);if(!h)return;if(!c||!c->backend){h(nil,nil);return;}id owner=self;[c->backend newRenderPipelineStateWithDescriptor:d completionHandler:^(Native540RenderPipeline *p,NSError *e){(void)owner;h(p,e);}];
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor*)d options:(MTLPipelineOption)o completionHandler:(void (^)(id,MTLRenderPipelineReflection*,NSError*))h {
-    if(!h)return;id owner=self;[context(self)->backend newRenderPipelineStateWithDescriptor:d options:o completionHandler:^(Native540RenderPipeline *p,MTLRenderPipelineReflection *r,NSError *e){(void)owner;h(p,r,e);}];
+    auto c=context(self);if(!h)return;if(!c||!c->backend){h(nil,nil,nil);return;}id owner=self;[c->backend newRenderPipelineStateWithDescriptor:d options:o completionHandler:^(Native540RenderPipeline *p,MTLRenderPipelineReflection *r,NSError *e){(void)owner;h(p,r,e);}];
 }
-- (id)newCommandQueue{return [context(self)->backend newCommandQueue];}
+- (id)newCommandQueue{auto c=context(self);return (c&&c->backend)?[c->backend newCommandQueue]:nil;}
 - (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)count {
     auto c=context(self);SEL selector=_cmd;
     if(!c||!c->desktop||![c->backend respondsToSelector:selector])return nil;
     return ((id(*)(id,SEL,NSUInteger))[c->backend methodForSelector:selector])(c->backend,selector,count);
 }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)count{return count==1;}
-- (int)retireResources{return [context(self)->backend retireResources];}
-- (NativeMetal540SessionRetirement::Record)retirementResult{return [context(self)->backend retirementResult];}
+- (int)retireResources{auto c=context(self);return (c&&c->backend)?[c->backend retireResources]:0;}
+- (NativeMetal540SessionRetirement::Record)retirementResult{auto c=context(self);return (c&&c->backend)?[c->backend retirementResult]:NativeMetal540SessionRetirement::Record{};}
 // Unsupported creation APIs fail explicitly; no dummy resource or Apple tier.
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n{return n==1;}
 - (id)newIndirectCommandBufferWithDescriptor:(id)d maxCommandCount:(NSUInteger)n options:(NSUInteger)o{(void)d;(void)n;(void)o;return nil;}
