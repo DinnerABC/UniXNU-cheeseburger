@@ -1375,9 +1375,13 @@ static void wifiWorkerThread(void *, wait_result_t) {
             return;
         }
 
+        uint32_t rxBefore = gRxPktCount;
         cb_modem_glink_poll(glinkRxBridge);
         drainPendingIrqs();
         int busy = nw_wifi_step();
+        if (gRxPktCount != rxBefore) {
+            busy = 1;
+        }
 
         if (!gNetStarted && nw_wifi_stats.stage >= 3) {
             struct nw_wifi_status st{};
@@ -1417,7 +1421,8 @@ static void wifiWorkerThread(void *, wait_result_t) {
         }
 
         sliceStarted = 0;
-        unsigned waitMs = nw_wifi_wait_ms(10);
+        unsigned maxWait = gTqftp.hasActiveSession() ? 1u : 10u;
+        unsigned waitMs = nw_wifi_wait_ms(maxWait);
         if (waitMs > 0) {
             uint64_t dl = 0;
             clock_interval_to_deadline(waitMs, kMillisecondScale, &dl);
