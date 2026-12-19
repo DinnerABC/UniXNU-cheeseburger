@@ -3911,6 +3911,17 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     bool diagHasFirstFsConst0 = false;
     uint32_t diagFirstDrawPrim = 0, diagFirstDrawCnt = 0;
     bool diagHasFirstDraw = false;
+    struct PerDrawDiag {
+        uint32_t fo = 0xfc, hp = 0, ij = 0xfc, fr = 0, hr = 0;
+        uint32_t bl = 0, wm = 0, ic = 0;
+        uint32_t fc[4] = {0, 0, 0, 0};
+        uint32_t bc[4] = {0, 0, 0, 0};
+    };
+    PerDrawDiag diagDraws[3] = {};
+    uint32_t diagDrawCnt = 0;
+    uint32_t curFsConst4[4] = {0, 0, 0, 0};
+    bool diagHasTex0 = false;
+    uint32_t diagTex0Dw0 = 0, diagTex0Dw1 = 0, diagTex0Nz = 0, diagTex0Pm = 0;
     uint32_t emittedIbWords = 0;
     uint32_t lastRtW = 0, lastRtH = 0;
     uint64_t lastRtTokenId = 0;
@@ -4018,14 +4029,58 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     diagFirstGcTag[diagFirstGcCnt++] =
                         (stBit << 15) | ((gc.dstOffVec4s & 0x7fu) << 8) | dw;
                 }
-                if (!diagHasFirstFsConst0 && gc.stage != 0u && !gc.dwords.empty()) {
-                    diagFirstFsConst0 = gc.dwords[0];
-                    diagHasFirstFsConst0 = true;
+                if (gc.stage != 0u && !gc.dwords.empty()) {
+                    if (!diagHasFirstFsConst0) {
+                        diagFirstFsConst0 = gc.dwords[0];
+                        diagHasFirstFsConst0 = true;
+                    }
+                    for (size_t ci = 0; ci < 4u; ++ci) {
+                        curFsConst4[ci] = (ci < gc.dwords.size()) ? gc.dwords[ci] : 0u;
+                    }
                 }
                 emitGraphicsConstA540(w, gc);
                 diagConstUploads++;
             }
             pendingConsts.clear();
+            if (dev->draw3dSubmitCount == 0 && !diagHasTex0) {
+                const RecordedBindless &fsBl = (curBindless[1].poolId != 0) ? curBindless[1] : curBindless[0];
+                if (fsBl.poolId) {
+                    auto pit = dev->resources.find(fsBl.poolId);
+                    if (pit != dev->resources.end() && pit->second.info.cpu_ptr &&
+                        fsBl.poolOffset < pit->second.info.size_bytes) {
+                        const uint64_t avail = pit->second.info.size_bytes - fsBl.poolOffset;
+                        const uint32_t sc = static_cast<uint32_t>(std::min<uint64_t>(avail / 64ULL, 200ULL));
+                        const auto *sl = reinterpret_cast<const uint32_t *>(
+                            static_cast<const uint8_t *>(pit->second.info.cpu_ptr) + fsBl.poolOffset);
+                        for (uint32_t t = 0; t < 16u && (NM_A740_SLOT_TEXTURE_BASE + t) < sc; ++t) {
+                            const uint32_t *td = sl + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
+                            if (td[15] == kA540DescMagicTex) {
+                                diagHasTex0 = true;
+                                diagTex0Dw0 = td[0];
+                                diagTex0Dw1 = td[1];
+                                const uint64_t tva = static_cast<uint64_t>(td[12]) | (static_cast<uint64_t>(td[13]) << 32);
+                                for (const auto &rkv : dev->resources) {
+                                    const auto &rr = rkv.second;
+                                    if (rr.gpuMapped && rr.info.cpu_ptr && rr.info.size_bytes >= 16ULL &&
+                                        tva >= rr.info.gpu_va && tva < rr.info.gpu_va + rr.info.size_bytes) {
+                                        const auto *tw = static_cast<const uint32_t *>(rr.info.cpu_ptr);
+                                        const size_t nw = static_cast<size_t>(rr.info.size_bytes / 4ULL);
+                                        const size_t st = std::max<size_t>(1, nw / 1024);
+                                        uint32_t tnz = 0;
+                                        for (size_t wi = 0; wi < nw; wi += st) {
+                                            if (tw[wi] != 0u) tnz++;
+                                        }
+                                        diagTex0Nz = tnz;
+                                        diagTex0Pm = tw[nw / 2];
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             return !w.overflow;
         };
 
@@ -4141,6 +4196,32 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         diagFirstDrawPrim = op.arg0;
                         diagFirstDrawCnt = op.arg2;
                     }
+                    if (dev->draw3dSubmitCount == 0 && diagDrawCnt < 3u) {
+                        auto &dd = diagDraws[diagDrawCnt++];
+                        dd.fo = ((curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                     ? curPipeline.mrtExt.mrts[0].ps_output_regid
+                                     : curPipeline.desc.ps_output_regid) & 0xffu;
+                        dd.hp = (curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                    ? (curPipeline.mrtExt.mrts[0].ps_output_half != 0 ? 1u : 0u)
+                                    : ((curPipeline.desc.fs_flags & (1u << 2)) != 0 ? 1u : 0u);
+                        dd.ij = (curPipeline.hasLinkageExt ? curPipeline.linkageExt.fs_ij_regid[0]
+                                                           : curPipeline.desc.ps_ij_persp_pixel_regid) & 0xffu;
+                        dd.fr = curPipeline.desc.fs_full_regs;
+                        dd.hr = curPipeline.desc.fs_half_regs;
+                        dd.bl = (curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                    ? (curPipeline.mrtExt.mrts[0].blend_enable != 0 ? 1u : 0u)
+                                    : (curPipeline.desc.blend_enable != 0 ? 1u : 0u);
+                        dd.wm = ((curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                     ? curPipeline.mrtExt.mrts[0].color_write_mask
+                                     : curPipeline.desc.color_write_mask) & 0xfu;
+                        dd.ic = op.arg2;
+                        std::memcpy(dd.fc, curFsConst4, sizeof(dd.fc));
+                        auto fsIt = dev->resources.find(curPipeline.desc.fs_token_id);
+                        if (fsIt != dev->resources.end() && fsIt->second.info.cpu_ptr &&
+                            curPipeline.desc.fs_offset + 16ULL <= fsIt->second.info.size_bytes) {
+                            std::memcpy(dd.bc, static_cast<const uint8_t *>(fsIt->second.info.cpu_ptr) + curPipeline.desc.fs_offset, 16);
+                        }
+                    }
                     w.reg1(REG_A5XX_VFD_INDEX_OFFSET, op.arg1);
                     w.reg1(REG_A5XX_VFD_INSTANCE_START_OFFSET, op.arg4);
                     w.reg1(REG_A5XX_PC_RESTART_INDEX, 0xffffffffu);
@@ -4165,6 +4246,32 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         diagHasFirstDraw = true;
                         diagFirstDrawPrim = op.arg0 | 0x10u;
                         diagFirstDrawCnt = op.arg2;
+                    }
+                    if (dev->draw3dSubmitCount == 0 && diagDrawCnt < 3u) {
+                        auto &dd = diagDraws[diagDrawCnt++];
+                        dd.fo = ((curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                     ? curPipeline.mrtExt.mrts[0].ps_output_regid
+                                     : curPipeline.desc.ps_output_regid) & 0xffu;
+                        dd.hp = (curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                    ? (curPipeline.mrtExt.mrts[0].ps_output_half != 0 ? 1u : 0u)
+                                    : ((curPipeline.desc.fs_flags & (1u << 2)) != 0 ? 1u : 0u);
+                        dd.ij = (curPipeline.hasLinkageExt ? curPipeline.linkageExt.fs_ij_regid[0]
+                                                           : curPipeline.desc.ps_ij_persp_pixel_regid) & 0xffu;
+                        dd.fr = curPipeline.desc.fs_full_regs;
+                        dd.hr = curPipeline.desc.fs_half_regs;
+                        dd.bl = (curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                    ? (curPipeline.mrtExt.mrts[0].blend_enable != 0 ? 1u : 0u)
+                                    : (curPipeline.desc.blend_enable != 0 ? 1u : 0u);
+                        dd.wm = ((curPipeline.hasMrtExt && curPipeline.mrtExt.mrt_count > 0)
+                                     ? curPipeline.mrtExt.mrts[0].color_write_mask
+                                     : curPipeline.desc.color_write_mask) & 0xfu;
+                        dd.ic = op.arg2;
+                        std::memcpy(dd.fc, curFsConst4, sizeof(dd.fc));
+                        auto fsIt = dev->resources.find(curPipeline.desc.fs_token_id);
+                        if (fsIt != dev->resources.end() && fsIt->second.info.cpu_ptr &&
+                            curPipeline.desc.fs_offset + 16ULL <= fsIt->second.info.size_bytes) {
+                            std::memcpy(dd.bc, static_cast<const uint8_t *>(fsIt->second.info.cpu_ptr) + curPipeline.desc.fs_offset, 16);
+                        }
                     }
 
                     const bool isU32 = (op.arg1 == NM_INDEX_TYPE_UINT32);
@@ -4260,25 +4367,28 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                                diagVsUboOff, diagFsUboOff, diagAttrCnt, diagBlend, diagWmask);
         }
         if (dev->draw3dSubmitCount == 1) {
-            const auto &pd = batch->pipelines.empty() ? RecordedPipeline{} : batch->pipelines.back();
-            const uint32_t vo0 = pd.hasLinkageExt ? pd.linkageExt.vs_out_reg[0] : pd.desc.vs_out_reg[0];
-            const uint32_t vd0 = pd.hasLinkageExt ? pd.linkageExt.vs_vpc_dst[0] : pd.desc.vs_vpc_dst[0];
-            const uint32_t fo0 = (pd.hasMrtExt && pd.mrtExt.mrt_count > 0)
-                                     ? pd.mrtExt.mrts[0].ps_output_regid
-                                     : pd.desc.ps_output_regid;
-            const uint32_t ij0 = pd.hasLinkageExt ? pd.linkageExt.fs_ij_regid[0]
-                                                  : pd.desc.ps_ij_persp_pixel_regid;
-            dev->sendTelemetry(4, "NMV2 P1 vo=%08x vd=%08x vc=%u/%u/%u fo=%x ij=%x il=%u/%u",
-                               vo0, vd0, pd.desc.vs_out_count, pd.desc.vpc_stride,
-                               pd.desc.num_nonpos_var, fo0 & 0xffu, ij0 & 0xffu,
-                               pd.desc.vs_instrlen, pd.desc.fs_instrlen);
-            const uint32_t hp0 = (pd.hasMrtExt && pd.mrtExt.mrt_count > 0)
-                                     ? (pd.mrtExt.mrts[0].ps_output_half != 0 ? 1u : 0u)
-                                     : ((pd.desc.fs_flags & (1u << 2)) != 0 ? 1u : 0u);
-            dev->sendTelemetry(4, "NMV2 P2 gc=%x,%x,%x,%x fc0=%08x hp=%u pr=%x",
-                               diagFirstGcTag[0], diagFirstGcTag[1],
-                               diagFirstGcTag[2], diagFirstGcTag[3],
-                               diagFirstFsConst0, hp0, diagFirstDrawPrim);
+            if (lastRtTokenId != 0) {
+                auto rtIt = dev->resources.find(lastRtTokenId);
+                if (rtIt != dev->resources.end()) {
+                    dev->sendTelemetry(4, "NMV2 RT0 fmt=%u st=%u va=%llx",
+                                       rtIt->second.pixelFormat,
+                                       rtIt->second.info.stride_bytes,
+                                       static_cast<unsigned long long>(rtIt->second.info.gpu_va));
+                }
+            }
+            if (diagHasTex0) {
+                dev->sendTelemetry(4, "NMV2 T0 d=%08x/%08x nz=%u pm=%08x",
+                                   diagTex0Dw0, diagTex0Dw1, diagTex0Nz, diagTex0Pm);
+            }
+            for (uint32_t di = 0; di < diagDrawCnt; ++di) {
+                const auto &dd = diagDraws[di];
+                dev->sendTelemetry(4, "NMV2 D%u fo=%x/%u ij=%x r=%u/%u b=%u/%x c=%u",
+                                   di, dd.fo, dd.hp, dd.ij, dd.fr, dd.hr, dd.bl, dd.wm, dd.ic);
+                dev->sendTelemetry(4, "NMV2 C%u %08x %08x %08x %08x",
+                                   di, dd.fc[0], dd.fc[1], dd.fc[2], dd.fc[3]);
+                dev->sendTelemetry(4, "NMV2 B%u %08x %08x %08x %08x",
+                                   di, dd.bc[0], dd.bc[1], dd.bc[2], dd.bc[3]);
+            }
         }
     } else {
         if (!dev->submitHwNopFenceLocked(fence)) {
