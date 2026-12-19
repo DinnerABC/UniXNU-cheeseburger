@@ -1990,7 +1990,8 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
                                  const uint64_t *fsExtraUbos, const bool *fsExtraValid,
                                  NmV2Device *dev,
                                  uint32_t *outTexCount, uint32_t *outSampCount,
-                                 uint32_t *outVsUboCount, uint32_t *outFsUboCount) {
+                                 uint32_t *outVsUboCount, uint32_t *outFsUboCount,
+                                 uint32_t *outFbFetchMask = nullptr) {
     const uint32_t *slots = nullptr;
     uint32_t slotCount = 0;
     if (bl.poolId) {
@@ -2005,13 +2006,29 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
     }
 
     // 1. Scan Textures (slots 32..47 -> A540 supports 16 textures per stage)
+    //    plus [[color(0..7)]] framebuffer-fetch descriptors (slots 192..199 -> t#15..t#8).
+    const uint32_t *texDescs[16] = {};
     int32_t maxTex = -1;
+    uint32_t fbFetchMask = 0u;
     if (slots) {
         for (uint32_t t = 0; t < 16u && (NM_A740_SLOT_TEXTURE_BASE + t) < slotCount; ++t) {
             const uint32_t *d = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
-            if (d[15] == kA540DescMagicTex) maxTex = static_cast<int32_t>(t);
+            if (d[15] == kA540DescMagicTex) {
+                texDescs[t] = d;
+                maxTex = static_cast<int32_t>(t);
+            }
+        }
+        for (uint32_t mi = 0; mi < 8u && (NM_A740_SLOT_FB_FETCH_BASE + mi) < slotCount; ++mi) {
+            const uint32_t *d = slots + (NM_A740_SLOT_FB_FETCH_BASE + mi) * 16u;
+            if (d[15] == kA540DescMagicTex) {
+                const uint32_t tslot = 15u - mi;
+                texDescs[tslot] = d;
+                fbFetchMask |= (1u << mi);
+                if (static_cast<int32_t>(tslot) > maxTex) maxTex = static_cast<int32_t>(tslot);
+            }
         }
     }
+    if (outFbFetchMask) *outFbFetchMask |= fbFetchMask;
 
     // 2. Scan Samplers (both regular 160..175 and inline constexpr 176..191)
     int32_t maxSamp = -1;
@@ -2061,8 +2078,8 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
             w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
             w.u32(0);
             for (uint32_t t = 0; t < n; ++t) {
-                const uint32_t *d = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
-                if (d[15] == kA540DescMagicTex) {
+                const uint32_t *d = texDescs[t];
+                if (d) {
                     for (int k = 0; k < 12; ++k) w.u32(d[k]);
                 } else {
                     for (int k = 0; k < 12; ++k) w.u32(0);
@@ -3716,8 +3733,13 @@ int32_t nm_v2_batch_fence_sync(NmV2CommandBatch *batch, uint32_t is_signal) {
 
 int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache,
                             uint32_t invalidate_cache) {
-    (void)flush_cache; (void)invalidate_cache;
-    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+    if (!batch) return NM_V2_ERR_INVALID_ARG;
+    BatchOp op{};
+    op.kind = BatchOpKind::Barrier;
+    op.arg0 = flush_cache;
+    op.arg1 = invalidate_cache;
+    batch->ops.push_back(op);
+    return NM_V2_OK;
 }
 
 // ============================================================================
@@ -3909,6 +3931,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t diagVsUboCount = 0;
     uint32_t diagFsUboCount = 0;
     uint32_t diagConstUploads = 0;
+    uint32_t diagFbFetchMask = 0;
+    uint32_t diagBarrierCount = 0;
     uint32_t diagVsCl = 0, diagFsCl = 0;
     uint32_t diagVsUboOff = 0xffffu, diagFsUboOff = 0xffffu;
     uint32_t diagAttrCnt = 0, diagBlend = 0, diagWmask = 0;
@@ -4043,7 +4067,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 const RecordedBindless &fsBl = (curBindless[1].poolId != 0) ? curBindless[1] : curBindless[0];
                 emitBindlessPoolA540(w, fsBl, false, true, vsUboPtrsOff, fsUboPtrsOff,
                                      nullptr, nullptr, extraUboVas[1], extraUboValid[1], dev,
-                                     &diagTexCount, &diagSampCount, nullptr, &diagFsUboCount);
+                                     &diagTexCount, &diagSampCount, nullptr, &diagFsUboCount,
+                                     &diagFbFetchMask);
                 bindlessDirty[1] = false;
                 extraUboDirty[1] = false;
             }
@@ -4250,6 +4275,30 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         const uint32_t s = bl.slot < 2u ? bl.slot : 0u;
                         curBindless[s] = bl;
                         bindlessDirty[s] = true;
+                    }
+                    break;
+                }
+                case BatchOpKind::Barrier: {
+                    if (inValidPass) {
+                        // Flush RB CCU color cache to sysmem and invalidate UCHE/TPL1 before
+                        // subsequent framebuffer-fetch ([[color(i)]]) texture reads.
+                        w.waitForIdle();
+                        if (op.arg0) {
+                            if (dev->eventBo.iova) {
+                                const uint32_t seq = ++dev->eventFlushSeq;
+                                w.eventWrite(PC_CCU_FLUSH_COLOR_TS, true, dev->eventBo.iova, seq);
+                                w.waitRegMem(dev->eventBo.iova, seq);
+                            } else {
+                                w.eventWrite(PC_CCU_FLUSH_COLOR_TS);
+                            }
+                            w.waitForIdle();
+                        }
+                        if (op.arg1) {
+                            w.pkt4(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN, 5);
+                            w.u32(0); w.u32(0); w.u32(0); w.u32(0); w.u32(0x12);
+                            w.waitForIdle();
+                        }
+                        diagBarrierCount++;
                     }
                     break;
                 }
@@ -4460,45 +4509,20 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
         }
         dev->draw3dSubmitCount++;
         if (dev->draw3dSubmitCount == 1) {
-            dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u c=%u",
+            dev->sendTelemetry(4, "NMV2 3D f=%llu w=%u d=%u/%u t=%u s=%u fb=%x br=%u",
                                static_cast<unsigned long long>(fence),
                                emittedIbWords, emitted3dDraws, emittedIdxDraws,
-                               diagTexCount, diagSampCount, diagConstUploads);
-            if (diagDrawCnt >= 2u) {
-                const auto &d1 = diagDraws[1];
-                dev->sendTelemetry(4, "NMV2 L1 o=%08x d=%08x m=%08x vp=%u/%u",
-                                   d1.vsOut0, d1.vsVpcDst0, d1.varMask0, d1.vpW, d1.vpH);
-                dev->sendTelemetry(4, "NMV2 A1 %x/%u/%x %x/%u/%x %x/%u/%x",
-                                   d1.attrFmt[0], d1.attrOff[0], d1.attrReg[0],
-                                   d1.attrFmt[1], d1.attrOff[1], d1.attrReg[1],
-                                   d1.attrFmt[2], d1.attrOff[2], d1.attrReg[2]);
-                dev->sendTelemetry(4, "NMV2 V1A %08x %08x %08x %08x",
-                                   d1.vd[0], d1.vd[1], d1.vd[2], d1.vd[3]);
-                dev->sendTelemetry(4, "NMV2 V1B %08x %08x %08x %08x",
-                                   d1.vd4[0], d1.vd4[1], d1.vd4[2], d1.vd4[3]);
-                dev->sendTelemetry(4, "NMV2 V1C %08x %08x %08x %08x",
-                                   d1.vd2[0], d1.vd2[1], d1.vd2[2], d1.vd2[3]);
-                dev->sendTelemetry(4, "NMV2 VC1A %08x %08x %08x %08x",
-                                   d1.vc[0], d1.vc[1], d1.vc[2], d1.vc[3]);
-                dev->sendTelemetry(4, "NMV2 VC1B %08x %08x %08x %08x",
-                                   d1.vc[4], d1.vc[5], d1.vc[6], d1.vc[7]);
-                dev->sendTelemetry(4, "NMV2 FC1A %08x %08x %08x %08x",
-                                   d1.fc[0], d1.fc[1], d1.fc[2], d1.fc[3]);
-                dev->sendTelemetry(4, "NMV2 FC1B %08x %08x %08x %08x",
-                                   d1.fc[4], d1.fc[5], d1.fc[6], d1.fc[7]);
-                dev->sendTelemetry(4, "NMV2 FS1A %08x %08x %08x %08x",
-                                   d1.bc[4], d1.bc[5], d1.bc[6], d1.bc[7]);
-                dev->sendTelemetry(4, "NMV2 FS1B %08x %08x %08x %08x",
-                                   d1.bc[8], d1.bc[9], d1.bc[10], d1.bc[11]);
-                dev->sendTelemetry(4, "NMV2 FS1C %08x %08x %08x %08x",
-                                   d1.bc[12], d1.bc[13], d1.bc[14], d1.bc[15]);
-                dev->sendTelemetry(4, "NMV2 VS1A %08x %08x %08x %08x",
-                                   d1.vsBc[0], d1.vsBc[1], d1.vsBc[2], d1.vsBc[3]);
-            }
+                               diagTexCount, diagSampCount, diagFbFetchMask, diagBarrierCount);
             if (diagDrawCnt >= 3u) {
                 const auto &d2 = diagDraws[2];
                 dev->sendTelemetry(4, "NMV2 D2V %08x %08x fc=%08x/%08x",
                                    d2.vd2[0], d2.vd2[1], d2.fc[0], d2.fc[1]);
+                dev->sendTelemetry(4, "NMV2 FS2A %08x %08x %08x %08x",
+                                   d2.bc[0], d2.bc[1], d2.bc[2], d2.bc[3]);
+                dev->sendTelemetry(4, "NMV2 FS2B %08x %08x %08x %08x",
+                                   d2.bc[4], d2.bc[5], d2.bc[6], d2.bc[7]);
+                dev->sendTelemetry(4, "NMV2 FS2C %08x %08x %08x %08x",
+                                   d2.bc[8], d2.bc[9], d2.bc[10], d2.bc[11]);
             }
         }
     } else {
