@@ -223,6 +223,99 @@ std::mutex classLock;
     }
 }
 @end
+
+@interface Native540Event16 : NSObject {
+    __weak id _device;
+    NSString *_label;
+}
+- (instancetype)initWithDevice:(id)device;
+@end
+@implementation Native540Event16
++ (void)initialize {
+    if (self == [Native540Event16 class]) {
+        Protocol *p = objc_getProtocol("MTLEvent");
+        if (p && !class_conformsToProtocol(self, p)) class_addProtocol(self, p);
+    }
+}
+- (instancetype)initWithDevice:(id)device {
+    if ((self = [super init])) { _device = device; }
+    return self;
+}
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+    if (NSMethodSignature *sig = [super methodSignatureForSelector:selector]) return sig;
+    return cbFallbackSignatureForSelector(selector);
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    CBMetalRecordUnknownSelectorName(sel_getName(invocation.selector));
+    if (invocation.methodSignature.methodReturnLength > 0) {
+        uint64_t zero[4] = {0, 0, 0, 0};
+        if (invocation.methodSignature.methodReturnLength <= sizeof(zero)) [invocation setReturnValue:zero];
+    }
+}
+@end
+
+@interface Native540SharedEvent16 : Native540Event16 {
+    std::atomic<uint64_t> _signaledValue;
+}
+@end
+@implementation Native540SharedEvent16
++ (void)initialize {
+    if (self == [Native540SharedEvent16 class]) {
+        Protocol *p = objc_getProtocol("MTLSharedEvent");
+        Protocol *spi = objc_getProtocol("MTLSharedEventSPI");
+        if (p && !class_conformsToProtocol(self, p)) class_addProtocol(self, p);
+        if (spi && !class_conformsToProtocol(self, spi)) class_addProtocol(self, spi);
+    }
+}
+- (uint64_t)signaledValue { return _signaledValue.load(std::memory_order_acquire); }
+- (void)setSignaledValue:(uint64_t)value { _signaledValue.store(value, std::memory_order_release); }
+- (id)newSharedEventHandle { return nil; }
+- (void)notifyListener:(id)listener atValue:(uint64_t)value block:(void (^)(id, uint64_t))block {
+    (void)listener;
+    if (block) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ block(self, value); });
+    }
+}
+- (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)timeoutMS {
+    (void)value; (void)timeoutMS; return YES;
+}
+@end
+
+@interface Native540Fence16 : NSObject {
+    __weak id _device;
+    NSString *_label;
+}
+- (instancetype)initWithDevice:(id)device;
+@end
+@implementation Native540Fence16
++ (void)initialize {
+    if (self == [Native540Fence16 class]) {
+        Protocol *p = objc_getProtocol("MTLFence");
+        if (p && !class_conformsToProtocol(self, p)) class_addProtocol(self, p);
+    }
+}
+- (instancetype)initWithDevice:(id)device {
+    if ((self = [super init])) { _device = device; }
+    return self;
+}
+- (id)device { return _device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
+    if (NSMethodSignature *sig = [super methodSignatureForSelector:selector]) return sig;
+    return cbFallbackSignatureForSelector(selector);
+}
+- (void)forwardInvocation:(NSInvocation *)invocation {
+    CBMetalRecordUnknownSelectorName(sel_getName(invocation.selector));
+    if (invocation.methodSignature.methodReturnLength > 0) {
+        uint64_t zero[4] = {0, 0, 0, 0};
+        if (invocation.methodSignature.methodReturnLength <= sizeof(zero)) [invocation setReturnValue:zero];
+    }
+}
+@end
 #else
 #define CB_TRACE16_ONCE(tag) do {} while (0)
 #endif
@@ -283,7 +376,23 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count;
 - (id)newIndirectCommandBufferWithDescriptor:(id)descriptor maxCommandCount:(NSUInteger)count options:(NSUInteger)options;
 - (id)newIndirectCommandBufferWithDescriptor:(id)descriptor maxCount:(NSUInteger)count options:(NSUInteger)options;
+- (id)newEvent;
+- (id)newEventWithOptions:(NSInteger)options;
+- (id)newSharedEvent;
+- (id)newSharedEventWithOptions:(NSInteger)options;
 - (id)newFence;
+- (BOOL)respondsToSelector:(SEL)selector;
+- (NSString *)productName;
+- (NSString *)vendorName;
+- (NSString *)familyName;
+- (NSUInteger)gpuCoreCount;
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
+- (NSUInteger)iosurfaceTextureAlignmentBytes;
+- (NSUInteger)linearTextureAlignmentBytes;
+- (NSUInteger)deviceLinearTextureAlignmentBytes;
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes;
+- (NSUInteger)minLinearTextureAlignmentForPixelFormat:(NSUInteger)format;
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format;
 - (id)newBufferWithBytesNoCopy:(void*)bytes length:(NSUInteger)length options:(NSUInteger)options deallocator:(void (^)(void*,NSUInteger))deallocator;
 - (id)newDepthStencilStateWithDescriptor:(id)descriptor;
 - (id)newSamplerStateWithDescriptor:(id)descriptor;
@@ -322,8 +431,19 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
     v.maxBufferLength=16384;
     if(c->desktop){v.maxColorAttachments=8;v.maxVertexAttributes=16;v.maxVertexBuffers=v.maxFragmentBuffers=8;
         v.maxVertexTextures=v.maxFragmentTextures=v.maxVertexSamplers=v.maxFragmentSamplers=8;
-        v.maxTextureWidth2D=v.maxTextureHeight2D=16384;v.maxBufferLength=16u*1024*1024;v.maxIOCommandsInFlight=1;
-        v.linearTextureAlignmentBytes=v.iosurfaceTextureAlignmentBytes=64;}
+        v.maxComputeBuffers=8;v.maxComputeTextures=8;v.maxComputeSamplers=8;
+        v.maxTotalComputeThreadsPerThreadgroup=512;v.maxComputeThreadgroupMemory=32768;
+        v.maxComputeThreadgroupMemoryAlignmentBytes=16;
+        v.maxInterpolants=16;v.maxInterpolatedComponents=64;
+        v.maxTextureWidth1D=16384;v.maxTextureWidth2D=v.maxTextureHeight2D=16384;
+        v.maxTextureWidth3D=v.maxTextureHeight3D=v.maxTextureDepth3D=2048;
+        v.maxTextureDimensionCube=16384;v.maxTextureLayers=2048;
+        v.maxBufferLength=16u*1024*1024;v.maxIOCommandsInFlight=1;
+        v.minConstantBufferAlignmentBytes=64;v.minBufferNoCopyAlignmentBytes=4096;
+        v.linearTextureAlignmentBytes=v.iosurfaceTextureAlignmentBytes=64;
+        v.iosurfaceReadOnlyTextureAlignmentBytes=64;
+        v.deviceLinearTextureAlignmentBytes=v.deviceLinearReadOnlyTextureAlignmentBytes=64;
+        v.linearTextureArrayAlignmentBytes=v.linearTextureArrayAlignmentSlice=64;}
     c->limits=v;
 }
 - (void)initFeatureQueries {
@@ -332,7 +452,23 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
     IMP imp=class_getMethodImplementation(class_getSuperclass(object_getClass(self)),@selector(initFeatureQueries));
     ((void(*)(id,SEL))imp)(self,@selector(initFeatureQueries));
 }
+- (BOOL)respondsToSelector:(SEL)selector {
+    if(selector==sel_registerName("targetDeviceInfo")){CB_TRACE16_ONCE("TR:D:hideTDI");return NO;}
+    IMP superImp=class_getMethodImplementation(class_getSuperclass(object_getClass(self)),@selector(respondsToSelector:));
+    return ((BOOL(*)(id,SEL,SEL))superImp)(self,@selector(respondsToSelector:),selector);
+}
 - (NSString*)name{return @"Adreno 540 (bounded native backend)";}
+- (NSString*)productName{return @"Adreno 540";}
+- (NSString*)vendorName{return @"Qualcomm";}
+- (NSString*)familyName{return @"Adreno540";}
+- (NSUInteger)gpuCoreCount{return 4;}
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes{return 64;}
+- (NSUInteger)iosurfaceTextureAlignmentBytes{return 64;}
+- (NSUInteger)linearTextureAlignmentBytes{return 64;}
+- (NSUInteger)deviceLinearTextureAlignmentBytes{return 64;}
+- (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes{return 64;}
+- (NSUInteger)minLinearTextureAlignmentForPixelFormat:(NSUInteger)format{(void)format;return 64;}
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)format{(void)format;return 64;}
 - (uint64_t)registryID{auto c=context(self);return c?c->registryID:0;}
 - (uint32_t)acceleratorPort{auto c=context(self);return c?c->service:0;}
 - (BOOL)hasUnifiedMemory{return YES;}
@@ -342,8 +478,9 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
 - (uint64_t)recommendedMaxWorkingSetSize{return 2ull<<30;}
 - (BOOL)supportsSampleCount:(NSUInteger)count{return count==1;}
 - (id)newBufferWithBytes:(const void*)bytes length:(NSUInteger)n options:(MTLResourceOptions)o {
-    auto c=context(self);if(!c||!c->backend||!bytes||!n||n>[self maxBufferLength])return nil;
-    return [c->backend newBufferWithBytes:bytes length:n options:o];
+    auto c=context(self);id r=(c&&c->backend&&bytes&&n&&n<=[self maxBufferLength])?[c->backend newBufferWithBytes:bytes length:n options:o]:nil;
+    if(!r)CB_TRACE16_ONCE("TR:D:bufBytesNil");
+    return r;
 }
 - (NSUInteger)maxBufferLength{auto c=context(self);return (c&&c->desktop)?16u*1024*1024:16384;}
 - (NSUInteger)currentAllocatedSize{auto c=context(self);return (c&&c->backend)?[c->backend currentAllocatedSize]:0;}
@@ -422,15 +559,44 @@ static Native540AdapterContext *context(id self){return objc_getAssociatedObject
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)n{return n==1;}
 - (id)newIndirectCommandBufferWithDescriptor:(id)d maxCommandCount:(NSUInteger)n options:(NSUInteger)o{(void)d;(void)n;(void)o;return nil;}
 - (id)newIndirectCommandBufferWithDescriptor:(id)d maxCount:(NSUInteger)n options:(NSUInteger)o{(void)d;(void)n;(void)o;return nil;}
-- (id)newFence{CB_TRACE16_ONCE("TR:D:fence");return nil;}
+- (id)newEvent{
+#ifdef NATIVE540_IOS16_ADAPTER
+    CB_TRACE16_ONCE("TR:D:newEvent");
+    return [[Native540Event16 alloc] initWithDevice:self];
+#else
+    return nil;
+#endif
+}
+- (id)newEventWithOptions:(NSInteger)options{(void)options;return [self newEvent];}
+- (id)newSharedEvent{
+#ifdef NATIVE540_IOS16_ADAPTER
+    CB_TRACE16_ONCE("TR:D:newShEvent");
+    return [[Native540SharedEvent16 alloc] initWithDevice:self];
+#else
+    return nil;
+#endif
+}
+- (id)newSharedEventWithOptions:(NSInteger)options{(void)options;return [self newSharedEvent];}
+- (id)newFence{
+#ifdef NATIVE540_IOS16_ADAPTER
+    CB_TRACE16_ONCE("TR:D:newFence");
+    return [[Native540Fence16 alloc] initWithDevice:self];
+#else
+    return nil;
+#endif
+}
 - (id)newBufferWithBytesNoCopy:(void*)p length:(NSUInteger)n options:(NSUInteger)o deallocator:(void (^)(void*,NSUInteger))deallocator{(void)p;(void)n;(void)o;(void)deallocator;return nil;}
 - (id)newDepthStencilStateWithDescriptor:(id)d {
-    auto c=context(self);if(!c||!c->desktop||![c->backend respondsToSelector:_cmd])return nil;
-    return ((id(*)(id,SEL,id))[c->backend methodForSelector:_cmd])(c->backend,_cmd,d);
+    auto c=context(self);if(!c||!c->desktop||![c->backend respondsToSelector:_cmd]){CB_TRACE16_ONCE("TR:D:dssNil");return nil;}
+    id r=((id(*)(id,SEL,id))[c->backend methodForSelector:_cmd])(c->backend,_cmd,d);
+    if(!r)CB_TRACE16_ONCE("TR:D:dssNil");
+    return r;
 }
 - (id)newSamplerStateWithDescriptor:(id)d {
-    auto c=context(self);if(!c||!c->desktop||![c->backend respondsToSelector:_cmd])return nil;
-    return ((id(*)(id,SEL,id))[c->backend methodForSelector:_cmd])(c->backend,_cmd,d);
+    auto c=context(self);if(!c||!c->desktop||![c->backend respondsToSelector:_cmd]){CB_TRACE16_ONCE("TR:D:smpNil");return nil;}
+    id r=((id(*)(id,SEL,id))[c->backend methodForSelector:_cmd])(c->backend,_cmd,d);
+    if(!r)CB_TRACE16_ONCE("TR:D:smpNil");
+    return r;
 }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)n options:(NSUInteger)o{(void)n;(void)o;return {0,0};}
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)d{(void)d;return {0,0};}

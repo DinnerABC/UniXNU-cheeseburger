@@ -11,6 +11,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <libgen.h>
@@ -165,6 +166,22 @@ using SetReportSendFn = void (*)(void (*)(const char *), void *);
     consoleLine("P21PLUGIN16 stage=desktop-device pid=%d", (int)getpid());
     if (selfInfo.dli_fbase) {
         sendMeta(2, "MA PBASE %llx", (unsigned long long)(uintptr_t)selfInfo.dli_fbase);
+    }
+    for (uint32_t i = 0, n = _dyld_image_count(); i < n; ++i) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "/QuartzCore")) {
+            intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+            Dl_info d0{}, d1{};
+            if (dladdr((void *)(0x181a3f660ull + (uintptr_t)slide), &d0)) {
+                const char *f0 = d0.dli_fname ? strrchr(d0.dli_fname, '/') : nullptr;
+                sendMeta(3, "MA S0 %.18s %.28s", f0 ? f0 + 1 : "?", d0.dli_sname ? d0.dli_sname : "?");
+            }
+            if (dladdr((void *)(0x188488538ull + (uintptr_t)slide), &d1)) {
+                const char *f1 = d1.dli_fname ? strrchr(d1.dli_fname, '/') : nullptr;
+                sendMeta(4, "MA S1 %.18s %.28s", f1 ? f1 + 1 : "?", d1.dli_sname ? d1.dli_sname : "?");
+            }
+            break;
+        }
     }
     return device;
 }
