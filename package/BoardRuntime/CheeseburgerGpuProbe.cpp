@@ -126,9 +126,10 @@ static void boostGpuClock(W &cc, unsigned targetMhz){
   actualMhz,targetMhz,preL,lval,frac,preMode,rd(cc,0x0),rd(cc,0x2c),preCfg,rd(cc,0x1074),postGfx);
 }
 
-static void probeGpuVoltage(){
- // Strictly read-only probe of SPMI PMIC Arbiter (0x800f000), pm8005_s1 (sid=5, 0x1400),
- // and gfx_mem_acc_corner (0x1fcf004) to confirm exact regulator type/subtype & live voltage.
+static void probeAndSetGpuVoltage(unsigned targetMhz){
+ // Probe SPMI PMIC Arbiter v3 (0x800f000), pm8005_s1 (sid=5, 0x1400, ppid=0x514),
+ // and gfx_mem_acc_corner (0x1fcf004). When targetMhz is specified, safely raise
+ // pm8005_s1 (FTSMPS2 / 2-byte mV LSB+MSB at 0x40..0x41) before GPUCC clock boost.
  W core; if(!mapw(core,0x800f000,0x1000)){IOLog("CB GPU pwr: core map fail\n");return;}
  const uint32_t ver=rd(core,0x0);
  const bool v5=(ver>=0x50000000u);
@@ -140,7 +141,8 @@ static void probeGpuVoltage(){
   if(rv && ((rv>>8)&0xfffu)==0x514u){apid=(int)i;break;}
  }
  uint32_t memacc=0;
- W ma; if(mapw(ma,0x1fcf000,0x1000)) memacc=rd(ma,0x4);
+ W ma; bool hasMa=mapw(ma,0x1fcf000,0x1000);
+ if(hasMa) memacc=rd(ma,0x4);
  if(apid<0){IOLog("CB GPU pwr: arb=%x apid=-1 memacc=%x\n",ver,memacc);return;}
  const unsigned obsOff=v5?(0x80u*(unsigned)apid):(0x8000u*(unsigned)apid);
  W obs; if(!mapw(obs,0x9400000ULL+(obsOff&~0xfffULL),0x1000)){IOLog("CB GPU pwr: arb=%x apid=%d obs map fail\n",ver,apid);return;}
@@ -159,10 +161,51 @@ static void probeGpuVoltage(){
   }
   return -1;
  };
- uint32_t ty=0,sub=0,vl=0,vh=0,en=0;
+ uint32_t ty=0,sub=0,vl=0,vh=0,en=0,ul=0,uh=0;
  int r1=spmiRd(0x04,ty),r2=spmiRd(0x05,sub),r3=spmiRd(0x40,vl),r4=spmiRd(0x41,vh),r5=spmiRd(0x46,en);
- IOLog("CB GPU pwr: arb=%x apid=%d type=%x/%x v=%x/%x en=%x rc=%d/%d/%d/%d/%d memacc=%x\n",
-  ver,apid,ty,sub,vl,vh,en,r1,r2,r3,r4,r5,memacc);
+ int r6=spmiRd(0x68,ul),r7=spmiRd(0x69,uh);
+ const unsigned curMv=(vh<<8)|vl;
+ const unsigned ulsMv=(r6==0&&r7==0)?((uh<<8)|ul):0u;
+ IOLog("CB GPU pwr: arb=%x apid=%d type=%x/%x v=%umV(%x/%x) uls=%umV en=%x rc=%d/%d/%d/%d/%d memacc=%x\n",
+  ver,apid,ty,sub,curMv,vl,vh,ulsMv,en,r1,r2,r3,r4,r5,memacc);
+
+ if(!targetMhz || ver!=0x30000000u || apid!=1 || ty!=0x1cu || !(en&0x80u) || r3!=0 || r4!=0 || r5!=0){
+  return;
+ }
+ // Target voltages aligned with cheeseburger-live.dts cpr4-ctrl@5061000 corners (4 mV step):
+ //   710 MHz: floor 756 mV, ceiling 1088 mV -> 980 mV (0x03d4)
+ //   596 MHz: floor 672 mV, ceiling  948 mV -> 900 mV (0x0384)
+ unsigned targetMv=(targetMhz>=670u)?980u:((targetMhz>=515u)?900u:0u);
+ if(targetMv==0u) return;
+ if(ulsMv>=756u && targetMv>ulsMv) targetMv=ulsMv & ~3u;
+ if(targetMv<=curMv) return;
+
+ // Ensure gfx_mem_acc_corner (0x1fcf004 bit 0) is cleared for high voltage corner.
+ if(hasMa && (memacc&1u)){
+  wr(ma,0x4,memacc & ~1u);
+  memacc=rd(ma,0x4);
+  IOLog("CB GPU pwr: memacc -> %x\n",memacc);
+ }
+
+ const unsigned wrOff=0x8000u*(unsigned)apid; // PMIC Arbiter v3, ee=0
+ W ch; if(!mapw(ch,0x8400000ULL+(wrOff&~0xfffULL),0x1000)){IOLog("CB GPU pwr: chnls map fail\n");return;}
+ const unsigned wrel=wrOff&0xfffu;
+ // EXT_WRITEL (opc=0), addr=0x40 (VOLTAGE_LSB), bc=1 (2 bytes: LSB + MSB in mV)
+ const uint32_t wdata=(targetMv&0xffu)|(((targetMv>>8)&0xffu)<<8);
+ const uint32_t wcmd=(0u<<27)|(0x40u<<4)|1u;
+ wr(ch,wrel+0x10u,wdata);
+ wr(ch,wrel+0x00u,wcmd);
+ int wrc=-1;
+ for(unsigned t=0;t<200;++t){
+  const uint32_t st=rd(ch,wrel+0x08u);
+  if(st&1u){wrc=(st&0xeu)?(int)st:0;break;}
+  IODelay(1);
+ }
+ IODelay(200); // allow FTSMPS2 rail to slew up before clock boost
+ uint32_t nvl=0,nvh=0;
+ int nr1=spmiRd(0x40,nvl),nr2=spmiRd(0x41,nvh);
+ IOLog("CB GPU pwr: set %umV->%umV wrc=%d readback=%umV(%x/%x) rrc=%d/%d\n",
+  curMv,targetMv,wrc,((nvh<<8)|nvl),nvl,nvh,nr1,nr2);
 }
 
 static void worker(void*,wait_result_t){
@@ -203,8 +246,9 @@ static void worker(void*,wait_result_t){
  cb_gpu[62]=(ahb?1u:0u)|(cxOn?2u:0u)|(gxOn?4u:0u)|(gfxOn?8u:0u);
  if(!(gxOn&&gfxOn)){cb_gpu[63]=2;return;}
  unsigned gpuClkMhz=0;
- probeGpuVoltage();
- if(PE_parse_boot_argn("cheeseburger-gpu-clk",&gpuClkMhz,sizeof gpuClkMhz)&&gpuClkMhz){
+ bool hasClk=PE_parse_boot_argn("cheeseburger-gpu-clk",&gpuClkMhz,sizeof gpuClkMhz)&&gpuClkMhz;
+ probeAndSetGpuVoltage(hasClk?gpuClkMhz:0u);
+ if(hasClk){
   boostGpuClock(cc,gpuClkMhz);
   // Refresh GPUCC snapshot so SHLOG001 records the live post-boost PLL/RCG state.
   for(unsigned i=0;i<sizeof gpuccRegs/sizeof gpuccRegs[0];++i)cb_gpu[4+i]=rd(cc,gpuccRegs[i]);

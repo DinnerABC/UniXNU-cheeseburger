@@ -34,8 +34,15 @@ static const char cb_lite_jobs[]=
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
  "com.apple.mediaserverd,com.apple.BTServer,com.apple.bluetoothd,com.apple.ReportCrash,"
  "com.apple.osanalyticshelper,com.apple.aggregated,"
- "com.apple.NanoUniverse.AegirProxyApp.AegirPoster";
-static char cb_policy_buf[3072];
+ "com.apple.NanoUniverse.AegirProxyApp.AegirPoster,"
+ "com.apple.driverkitd,com.apple.vmd,com.apple.corevm.vmd,com.apple.contextstored,"
+ "com.apple.suggestd,com.apple.healthd,com.apple.rapportd,com.apple.assistantd,"
+ "com.apple.cloudd,com.apple.nsurlsessiond,com.apple.homed,com.apple.routined,"
+ "com.apple.remindd,com.apple.proactived,com.apple.calaccessd,com.apple.parsecd,"
+ "com.apple.parsec-fbf,com.apple.triald,com.apple.biomed,com.apple.diagnosticd,"
+ "com.apple.analyticsd,com.apple.powerlogd,com.apple.symptomd,com.apple.symptomsd,"
+ "com.apple.tipsd";
+static char cb_policy_buf[4096];
 
 static int cb_append_job(const char **cursor) {
  const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
