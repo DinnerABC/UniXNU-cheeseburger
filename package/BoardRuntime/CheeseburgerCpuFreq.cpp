@@ -51,7 +51,8 @@ struct ClusterState {
     uint32_t failReason;
     int votedIdx;
     uint32_t preMHz, votedMHz, maxMHz;
-    uint32_t apcsPllL, apcsPllMode, apcsRcgrCfg;
+    uint32_t apcsPllL, apcsPllMode, apcsPllStatus, apcsRcgrCmd, apcsRcgrCfg;
+    uint32_t osmEnRaw, osmDesiredRaw;
 };
 
 IOMemoryMap *gOsmMap = nullptr;
@@ -93,10 +94,16 @@ static uint32_t rowHz(unsigned c, uint32_t idx) {
 }
 
 static void readApcsDiag(unsigned c) {
+    if (gOsm) {
+        gCluster[c].osmEnRaw = osmRd(osmBase(c) + 0x1004U);
+        gCluster[c].osmDesiredRaw = osmRd(osmBase(c) + 0x1f10U);
+    }
     if (!gApcs[c]) return;
+    gCluster[c].apcsRcgrCmd = apcsRd(c, 0x1050);
     gCluster[c].apcsRcgrCfg = apcsRd(c, 0x1054);
     gCluster[c].apcsPllMode = apcsRd(c, 0x6000);
     gCluster[c].apcsPllL = apcsRd(c, 0x6004) & 0xffU;
+    gCluster[c].apcsPllStatus = apcsRd(c, 0x602c);
 }
 
 static bool validateCluster(unsigned c) {
@@ -258,6 +265,12 @@ extern "C" void cheeseburger_cpufreq_probe(void) {
     }
     formatRow();
     IOLog("CB %s\n", cheeseburger_cpufreq_row);
+    for (unsigned c = 0; c < 2; ++c) {
+        const ClusterState &st = gCluster[c];
+        IOLog("CB CPUFREQ c%u raw: osmEn=%x osmDes=%x cmd=%x cfg=%x mode=%x L=%x st=%x\n",
+              c, st.osmEnRaw, st.osmDesiredRaw, st.apcsRcgrCmd, st.apcsRcgrCfg,
+              st.apcsPllMode, st.apcsPllL, st.apcsPllStatus);
+    }
 }
 
 extern "C" void cheeseburger_cpufreq_poll(void) {

@@ -68,10 +68,10 @@ static void boostGpuClock(W &cc, unsigned targetMhz){
  unsigned actualMhz=257u;
  if(targetMhz>260u){
   // VCO = targetMhz * 2 (OUT_EVEN div 2, GFX3D RCG hid_div=1 -> div 1).
-  // Clamp L to [26, 37] (249.6..355.2 MHz GFX3D) to stay safely inside boot VDD_GPU_GX.
+  // Adreno 540 native OPP range: 257..710.4 MHz (L=26..74).
   lval=(targetMhz*20u+96u)/192u;
   if(lval<26u)lval=26u;
-  if(lval>37u)lval=37u;
+  if(lval>74u)lval=74u;
   frac=0u;
   actualMhz=(lval*96u+5u)/10u;
  }
