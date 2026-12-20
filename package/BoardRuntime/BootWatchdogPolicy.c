@@ -32,6 +32,8 @@ static const char cb_lite_jobs[]=
  "com.apple.mobile.obliteration,com.apple.coreduetd,com.apple.PerfPowerServices,"
  "com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
+ "com.apple.mediaserverd,com.apple.BTServer,com.apple.bluetoothd,"
+ "com.apple.driverkitd,com.apple.vmd,com.apple.corevm.vmd,"
  "com.apple.NanoUniverse.AegirProxyApp.AegirPoster,com.apple.NanoUniverse.AegirProxyApp";
 static char cb_policy_buf[4096];
 
