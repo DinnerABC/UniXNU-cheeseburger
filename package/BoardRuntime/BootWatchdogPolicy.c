@@ -41,7 +41,8 @@ static const char cb_lite_jobs[]=
  "com.apple.remindd,com.apple.proactived,com.apple.calaccessd,com.apple.parsecd,"
  "com.apple.parsec-fbf,com.apple.triald,com.apple.biomed,com.apple.diagnosticd,"
  "com.apple.analyticsd,com.apple.powerlogd,com.apple.symptomd,com.apple.symptomsd,"
- "com.apple.tipsd";
+ "com.apple.tipsd,com.apple.fitcored,com.apple.languageassetd,com.apple.watchlistd,"
+ "com.apple.localizationswitcherd,com.apple.NanoUniverse.AegirProxyApp";
 static char cb_policy_buf[4096];
 
 static int cb_append_job(const char **cursor) {

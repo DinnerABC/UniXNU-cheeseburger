@@ -297,6 +297,11 @@ class AGXDeviceUserClient : public IOUserClient {
         CheeseburgerGpu::ImportedCacheState cache{};
         BoSpan spans[64]={};
         unsigned spanCount=0;
+        // Cached coalesced physical runs for imported BOs so maintainImports()
+        // avoids re-walking getPhysicalSegment() on every submit and wait.
+        struct PhysRun { uint64_t pa=0, bytes=0; };
+        PhysRun *physRuns=nullptr;
+        unsigned physRunCount=0;
         // Identity in the global hold table. Holds survive this client, so a
         // later client's handle 1 can never release this object's pages.
         uint64_t serial=0;
@@ -545,6 +550,7 @@ void AGXDeviceUserClient::quarantine(Bo &bo) {
             (unsigned long long)bo.iova,holdsCount(bo.serial));
     }
     IOLockUnlock(gRetireLock);
+    if(bo.physRuns){IODeleteData(bo.physRuns,Bo::PhysRun,bo.physRunCount);bo.physRuns=nullptr;bo.physRunCount=0;}
     bo=Bo();
 }
 bool AGXDeviceUserClient::freeBo(Bo &bo) {
@@ -613,6 +619,7 @@ bool AGXDeviceUserClient::freeBo(Bo &bo) {
             off+=uint64_t(pages)*4096;
         }
     }
+    if(bo.physRuns){IODeleteData(bo.physRuns,Bo::PhysRun,bo.physRunCount);bo.physRuns=nullptr;bo.physRunCount=0;}
     OSSafeReleaseNULL(bo.buf);
     bo=Bo();
     return true;
@@ -823,6 +830,35 @@ IOReturn AGXDeviceUserClient::boMap(const NativeAdrenoAbiBoMap &m,NativeAdrenoAb
     }
     bo->spanCount=runs<64?runs:64;
     for(unsigned i=0;i<bo->spanCount;++i)bo->spans[i]={gClientRuns[i].iova,gClientRuns[i].pa,gClientRuns[i].pages};
+    if(bo->physRuns){IODeleteData(bo->physRuns,Bo::PhysRun,bo->physRunCount);bo->physRuns=nullptr;bo->physRunCount=0;}
+    if(bo->imported&&runs){
+        unsigned cr=0;
+        uint64_t prevPa=0,prevBytes=0;
+        for(unsigned i=0;i<runs;++i){
+            const uint64_t rpa=gClientRuns[i].pa;
+            const uint64_t rbytes=uint64_t(gClientRuns[i].pages)*4096;
+            if(cr&&prevPa+prevBytes==rpa&&prevBytes<=UINT64_MAX-rbytes){
+                prevBytes+=rbytes;
+            }else{
+                prevPa=rpa;prevBytes=rbytes;++cr;
+            }
+        }
+        Bo::PhysRun *pr=cr?IONewData(Bo::PhysRun,cr):nullptr;
+        if(pr){
+            unsigned w=0;
+            for(unsigned i=0;i<runs;++i){
+                const uint64_t rpa=gClientRuns[i].pa;
+                const uint64_t rbytes=uint64_t(gClientRuns[i].pages)*4096;
+                if(w&&pr[w-1].pa+pr[w-1].bytes==rpa&&pr[w-1].bytes<=UINT64_MAX-rbytes){
+                    pr[w-1].bytes+=rbytes;
+                }else{
+                    pr[w++]={rpa,rbytes};
+                }
+            }
+            bo->physRuns=pr;
+            bo->physRunCount=w;
+        }
+    }
     bo->iova=m.iova;bo->permissions=m.permissions;bo->mapped=true;
     r.iova=m.iova;
     native_adreno_service_stats[4]=native_adreno_service_stats[4]+1;
@@ -861,11 +897,14 @@ IOReturn AGXDeviceUserClient::boImport(const NativeAdrenoAbiBoImport &a,NativeAd
     if(prepared!=kIOReturnSuccess){d->release();return prepared;}
     bool valid=d->getLength()==a.bytes;
     uint64_t first=0;
-    for(IOByteCount off=0;valid&&off<a.bytes;off+=4096){
+    for(IOByteCount off=0;valid&&off<a.bytes;){
         IOByteCount seg=0;
         const uint64_t pa=d->getPhysicalSegment(off,&seg,kIOMemoryMapperNone);
-        if(!pa||(pa&4095)||seg<4096||pa>=(1ull<<36)||4096>(1ull<<36)-pa)valid=false;
+        uint64_t run=uint64_t(seg)&~UINT64_C(4095);
+        if(run>a.bytes-off)run=a.bytes-off;
+        if(!pa||(pa&4095)||run<4096||pa>=(1ull<<36)||run>(1ull<<36)-pa){valid=false;break;}
         if(!off)first=pa;
+        off+=run;
     }
     Bo &bo=bos_[index];
     bo=Bo();
@@ -930,6 +969,13 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
                 }
                 return status;
             };
+            if(bo.physRuns&&bo.physRunCount){
+                for(unsigned r=0;r<bo.physRunCount;++r){
+                    const int status=flushPending(bo.physRuns[r].pa,bo.physRuns[r].bytes);
+                    if(status)return status;
+                }
+                return 0;
+            }
             for(uint64_t offset=0;offset<bo.bytes;){
                 IOByteCount n=0;
                 const uint64_t physical=bo.desc->getPhysicalSegment(offset,&n,kIOMemoryMapperNone);
