@@ -62,3 +62,15 @@ void p21_scanout_complete(void) {
  }
  ml_set_interrupts_enabled(irq);
 }
+
+// Release an active OS scanout reservation when an async GPU hand-off swap
+// finishes on the scanout worker thread (different from the submitting thread).
+void p21_scanout_complete_handoff(void) {
+ boolean_t irq=ml_set_interrupts_enabled(FALSE);
+ __atomic_fetch_add(&p21_scanout_generation,1,__ATOMIC_RELEASE);
+ if(__atomic_load_n(&p20_scanout_state,__ATOMIC_ACQUIRE)==1) {
+  p21_copy_owner=THREAD_NULL;
+  __atomic_store_n(&p20_scanout_state,0,__ATOMIC_RELEASE);
+ }
+ ml_set_interrupts_enabled(irq);
+}

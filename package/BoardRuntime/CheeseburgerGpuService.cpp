@@ -666,10 +666,12 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         if(!scanout)return kIOReturnNotReady;
         scanout->retain();
         *memory=scanout;
-        // Use write-combine (matches sheng's WC BO model) while cheeseburger
-        // still copies into 0x5343 from CPU; strongly-ordered InhibitCache
-        // capped CPU writes at ~24 MB/s (341 ms/frame in R38).
-        *options=kIOMapAnywhere|kIOMapWriteCombineCache;
+        // Match NativeLegacyDisplay::bootMapping and NativeGOPPresenter::mapping
+        // (kIOMapCopybackCache by default, cleaned in completeSwap): WC mapped
+        // writes to 0x5343 took 265-305 ms/frame on MSM8998.
+        unsigned wc=0;
+        PE_parse_boot_argn("cheeseburger-scanout-wc",&wc,sizeof wc);
+        *options=kIOMapAnywhere|(wc?kIOMapWriteCombineCache:kIOMapCopybackCache);
         return kIOReturnSuccess;
     }
     if(!abi_)return kIOReturnUnsupported;

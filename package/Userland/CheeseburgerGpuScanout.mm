@@ -26,7 +26,7 @@ constexpr uint32_t kTunnelMagic = 0x4e544e4cu;
 constexpr uint32_t kTunnelProbe = 0xffffffffu;
 constexpr uint32_t kHandoffBase = 0x7000u;
 constexpr uint32_t kScanoutMemType = 0x5343u;
-constexpr uint32_t kScanoutMapFlags = 0x401u; // kIOMapAnywhere | kIOMapWriteCombineCache
+constexpr uint32_t kScanoutMapFlags = 0x301u; // kIOMapAnywhere | kIOMapCopybackCache
 
 struct ScanoutContext {
     io_connect_t conn = 0;
@@ -138,43 +138,11 @@ public:
         // until A540 hardware GPU blit/compute scanout is implemented.
         uint8_t *dst = static_cast<uint8_t *>(scanout_.base);
         const uint8_t *src = static_cast<const uint8_t *>(frame.base);
-        const size_t shadowBytes = static_cast<size_t>(frame.height) * row;
-        bool fullCopy = false;
-        if (!shadow_ || shadowBytes_ != shadowBytes || shadowScanout_ != scanout_.base) {
-            free(shadow_);
-            shadow_ = static_cast<uint8_t *>(malloc(shadowBytes));
-            shadowBytes_ = shadow_ ? shadowBytes : 0;
-            shadowScanout_ = scanout_.base;
-            fullCopy = true;
+        for (uint32_t y = 0; y < frame.height; ++y) {
+            memcpy(dst + static_cast<size_t>(y) * scanout_.stride,
+                   src + static_cast<size_t>(y) * frame.stride, row);
         }
-        uint32_t dirtyRows = 0;
-        if (!shadow_ || fullCopy) {
-            for (uint32_t y = 0; y < frame.height; ++y) {
-                const uint8_t *sr = src + static_cast<size_t>(y) * frame.stride;
-                uint8_t *dr = dst + static_cast<size_t>(y) * scanout_.stride;
-                memcpy(dr, sr, row);
-                if (shadow_) memcpy(shadow_ + static_cast<size_t>(y) * row, sr, row);
-            }
-            dirtyRows = frame.height;
-        } else {
-            for (uint32_t y = 0; y < frame.height; ++y) {
-                const uint8_t *sr = src + static_cast<size_t>(y) * frame.stride;
-                uint8_t *sh = shadow_ + static_cast<size_t>(y) * row;
-                if (memcmp(sh, sr, row) == 0) continue;
-                // Narrow to the tight 16-byte-aligned dirty span within the row.
-                size_t first = 0;
-                while (first + 16 <= row && memcmp(sh + first, sr + first, 16) == 0) first += 16;
-                size_t last = row;
-                while (last >= first + 16 && memcmp(sh + last - 16, sr + last - 16, 16) == 0) last -= 16;
-                if (last > first) {
-                    uint8_t *dr = dst + static_cast<size_t>(y) * scanout_.stride;
-                    memcpy(dr + first, sr + first, last - first);
-                    memcpy(sh + first, sr + first, last - first);
-                    ++dirtyRows;
-                }
-            }
-        }
-        lastDirtyRows_ = dirtyRows;
+        lastDirtyRows_ = frame.height;
         __asm__ volatile("dsb sy" ::: "memory");
         return kOk;
     }
@@ -229,9 +197,6 @@ private:
     bool ready_ = false;
     Source sources_[kSources] = {};
     uint64_t uses_ = 0;
-    uint8_t *shadow_ = nullptr;
-    size_t shadowBytes_ = 0;
-    void *shadowScanout_ = nullptr;
     uint32_t lastDirtyRows_ = 0;
 public:
     uint32_t lastDirtyRows() const { return lastDirtyRows_; }

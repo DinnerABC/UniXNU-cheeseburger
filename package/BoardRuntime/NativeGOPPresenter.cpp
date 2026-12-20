@@ -9,6 +9,7 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "NativeGOPWire.h"
+extern "C" void flush_dcache(vm_offset_t,unsigned,boolean_t);
 extern "C" {
 volatile uint32_t native_gop_ready,native_gop_failures;
 volatile uint64_t native_gop_transfers,native_gop_bytes,native_gop_physical,native_gop_virtual;
@@ -87,8 +88,10 @@ bool NativeGOPPresenter::start(IOService *provider) {
        video.v_rowBytes<video.v_width*4 || video.v_rowBytes>UINT64_MAX/video.v_height)return false;
     // The hand-off presenter is attached away from the display subsystem's node (the original display code enumerates that node's children),
     // so the framebuffer memory comes from the node it names instead of its provider.
-    // Match the console and legacy scanout aliases: Normal Inner/Outer Non-Cacheable.
-    mapping=(memorySource?memorySource:provider)->mapDeviceMemoryWithIndex(0,kIOMapWriteCombineCache);
+    // Match NativeLegacyDisplay::bootMapping (kIOMapCopybackCache) so DRAM GOP
+    // scanout writes run at cacheable bandwidth and clean once per frame.
+    unsigned wc=0;PE_parse_boot_argn("cheeseburger-scanout-wc",&wc,sizeof wc);
+    mapping=(memorySource?memorySource:provider)->mapDeviceMemoryWithIndex(0,wc?kIOMapWriteCombineCache:kIOMapCopybackCache);
     if(!mapping || !mapping->getVirtualAddress() || mapping->getPhysicalAddress()!=video.v_baseAddr ||
        mapping->getLength()!=video.v_rowBytes*video.v_height)return false;
     gate=IOLockAlloc();if(!gate)return false;
@@ -184,7 +187,13 @@ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
     IOLockUnlock(gate);
     OSSafeReleaseNULL(done.map);done.memory->release();
     if(status)__atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);
-    else native_gop_gpu_completions=native_gop_gpu_completions+1;
+    else {
+        if(mapping && mapping->getVirtualAddress() && mapping->getLength()) {
+            flush_dcache((vm_offset_t)mapping->getVirtualAddress(),(unsigned)mapping->getLength(),FALSE);
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        native_gop_gpu_completions=native_gop_gpu_completions+1;
+    }
     native_legacy_gpu_complete(done.display,status);return kIOReturnSuccess;
 }
 // The client went away with a frame outstanding: the display driver is told it failed, so it can use its own path instead of waiting forever.
