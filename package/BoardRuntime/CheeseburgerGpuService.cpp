@@ -286,7 +286,7 @@ class AGXDeviceUserClient : public IOUserClient {
         // Kernel view of the buffer (page runs are walked separately).
         void *cpu=nullptr;
         IOMemoryDescriptor *desc=nullptr;
-        uint32_t token=0;
+        uint32_t token=0,permissions=0;
         bool mapped=false,cpuMapped=false;
         // An imported BO wraps the caller's own pages; a BO may therefore be
         // several physically contiguous runs that are mapped one by one.
@@ -807,7 +807,7 @@ IOReturn AGXDeviceUserClient::boMap(const NativeAdrenoAbiBoMap &m,NativeAdrenoAb
     }
     bo->spanCount=runs<64?runs:64;
     for(unsigned i=0;i<bo->spanCount;++i)bo->spans[i]={gClientRuns[i].iova,gClientRuns[i].pa,gClientRuns[i].pages};
-    bo->iova=m.iova;bo->mapped=true;
+    bo->iova=m.iova;bo->permissions=m.permissions;bo->mapped=true;
     r.iova=m.iova;
     native_adreno_service_stats[4]=native_adreno_service_stats[4]+1;
     native_adreno_service_stats[13]=native_adreno_service_stats[13]+bo->bytes/4096;
@@ -891,7 +891,12 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         if(!bo.handle||!bo.imported||!bo.mapped)continue;
         if(!bo.desc||bo.completeFailed||bo.cache.failed)return kIOReturnNotReady;
         if(acquire&&(!bo.cache.pending||bo.cache.fence!=fence))continue;
+        const bool gpuWritable=(bo.permissions&2u)!=0;
+        const bool skipAcquire=acquire&&!gpuWritable;
         auto maintain=[&](){
+            if(skipAcquire)return 0;
+            const NativeAdrenoCacheOperation op=acquire?NativeAdrenoInvalidate:
+                (gpuWritable?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
             return CheeseburgerGpu::maintainImportedPages(bo.bytes,gPhysBase,gPhysSize,
                 [&](uint64_t offset,uint64_t &length){
                     IOByteCount n=0;const uint64_t pa=bo.desc->getPhysicalSegment(offset,&n,kIOMemoryMapperNone);
@@ -899,8 +904,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
                 },[&](uint64_t physical,uint64_t bytes){
                     // Reuse the pinned physical-cache primitive. Unlike its
                     // framebuffer caller, imports must all be validated DRAM.
-                    return int(NativeAdrenoMaintainPhysicalPages(physical,size_t(bytes),
-                        acquire?NativeAdrenoInvalidate:NativeAdrenoCleanInvalidate));
+                    return int(NativeAdrenoMaintainPhysicalPages(physical,size_t(bytes),op));
                 });
         };
         unsigned holds=0;
@@ -910,7 +914,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
             CheeseburgerGpu::publishImportedBuffer(bo.cache,holds,maintain);
         if(rc){native_adreno_import_cache[3]=native_adreno_import_cache[3]+1;return kIOReturnIOError;}
         native_adreno_import_cache[acquire?1:0]=native_adreno_import_cache[acquire?1:0]+1;
-        native_adreno_import_cache[2]=native_adreno_import_cache[2]+bo.bytes;
+        if(!skipAcquire)native_adreno_import_cache[2]=native_adreno_import_cache[2]+bo.bytes;
     }
     return kIOReturnSuccess;
 }

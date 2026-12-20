@@ -1079,29 +1079,17 @@ struct NmV2Device {
     }
 
     void flushAllGpuMappedResourcesLocked() {
-        for (auto &kv : resources) {
-            auto &r = kv.second;
-            if (r.isViewOrHeapChild || !r.gpuMapped || !r.info.cpu_ptr || r.info.size_bytes == 0) continue;
-            // Imported BOs (IOSurface backing) are cleaned & invalidated by kernel maintainImports(false) on every submit.
-            if (r.ownsKernelBo && r.kernelBo.imported) continue;
-            sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
-            telemetry.cache_clean_calls++;
-            telemetry.cache_clean_bytes += r.info.size_bytes;
-        }
+        // Owned slabs/BOs are mapped kIOMapInhibitCache (uncached) by CheeseburgerGpuService,
+        // and imported BOs are cleaned by kernel maintainImports(false) on submit; only a DSB is needed.
+        __asm__ volatile("dsb sy" ::: "memory");
     }
 
     void invalidateGpuDirtyResourcesLocked() {
         for (auto &kv : resources) {
-            auto &r = kv.second;
-            if (!r.gpuDirty) continue;
-            r.gpuDirty = false;
-            if (!r.info.cpu_ptr || r.info.size_bytes == 0) continue;
-            // Imported BOs are invalidated by kernel maintainImports(true) on WaitFence.
-            if (r.ownsKernelBo && r.kernelBo.imported) continue;
-            sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
-            telemetry.cache_invalidate_calls++;
-            telemetry.cache_invalidate_bytes += r.info.size_bytes;
+            kv.second.gpuDirty = false;
         }
+        // Owned slabs/BOs are uncached (kIOMapInhibitCache) and imported RW BOs are invalidated by kernel maintainImports(true).
+        __asm__ volatile("dsb sy" ::: "memory");
     }
 
     int32_t waitFenceLocked(uint64_t fence, uint64_t timeoutNs) {
