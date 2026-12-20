@@ -4,12 +4,15 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <kern/task.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "NativeGOPWire.h"
 extern "C" void flush_dcache(vm_offset_t,unsigned,boolean_t);
+extern "C" IOBufferMemoryDescriptor *cheeseburger_gpu_flip_buf(uint64_t *pa,uint32_t *stride,uint32_t *bytes) __attribute__((weak_import));
+extern "C" int native_legacy_flip_commit(uint64_t pa,uint32_t stride,uint32_t width,uint32_t height) __attribute__((weak_import));
 extern "C" {
 volatile uint32_t native_gop_ready,native_gop_failures;
 volatile uint64_t native_gop_transfers,native_gop_bytes,native_gop_physical,native_gop_virtual;
@@ -37,9 +40,14 @@ class NativeGOPPresenter : public IOService {
     IOService *memorySource=nullptr;
     // GPU hand-off (sheng-fb-gpu=1): one offered frame at a time, from the display driver to the privileged client.
     bool gpuMode=false,gpuClient=false;
+    bool flipChecked=false,flipActive=false,flipCommitted=false;
+    IOBufferMemoryDescriptor *flipDesc=nullptr;
+    uint64_t flipPa=0;
+    uint32_t flipStride=0,flipBytes=0;
     struct {bool offered,delivered;uint64_t sequence;void *display;IOMemoryDescriptor *memory;IOMemoryMap *map;
             uint64_t stride;uint32_t width,height;} swap={};
     uint64_t swapSequence=0;
+    void ensureFlipTarget();
     IOReturn waitSwap(task_t,uint64_t timeoutMs,NGPSwap *);
     IOReturn completeSwap(uint64_t sequence,int status);
     void abandonSwap();
@@ -180,6 +188,21 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
     out->width=width;out->height=height;out->format=NGP_BGRX8888;out->reserved=0;
     IOLockUnlock(gate);return kIOReturnSuccess;
 }
+void NativeGOPPresenter::ensureFlipTarget() {
+    if(flipChecked)return;
+    flipChecked=true;
+    unsigned on=1;PE_parse_boot_argn("cheeseburger-flip-target",&on,sizeof on);
+    if(!on || !&cheeseburger_gpu_flip_buf || !&native_legacy_flip_commit)return;
+    uint64_t pa=0;uint32_t stride=0,bytes=0;
+    IOBufferMemoryDescriptor *buf=cheeseburger_gpu_flip_buf(&pa,&stride,&bytes);
+    if(!buf || !pa || (pa>>32) || !stride || stride<mode.width*4 ||
+       uint64_t(stride)*mode.height>bytes)return;
+    flipDesc=buf;flipPa=pa;flipStride=stride;flipBytes=bytes;
+    mode.stride=stride;mode.bytes=bytes;
+    flipActive=true;
+    IOLog("CB DISP flip-target: active pa=%llx stride=%u bytes=%u\n",
+          (unsigned long long)flipPa,flipStride,flipBytes);
+}
 IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
     IOLockLock(gate);
     if(!swap.offered || !swap.delivered || swap.sequence!=sequence) {IOLockUnlock(gate);return kIOReturnBadArgument;}
@@ -188,7 +211,16 @@ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
     OSSafeReleaseNULL(done.map);done.memory->release();
     if(status)__atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);
     else {
-        if(mapping && mapping->getVirtualAddress() && mapping->getLength()) {
+        if(flipActive && flipDesc && flipDesc->getBytesNoCopy()) {
+            flush_dcache((vm_offset_t)flipDesc->getBytesNoCopy(),flipBytes,FALSE);
+            __asm__ volatile("dsb sy" ::: "memory");
+            if(!flipCommitted) {
+                const int frc=native_legacy_flip_commit(flipPa,flipStride,mode.width,mode.height);
+                flipCommitted=(frc==0);
+                IOLog("CB DISP flip-target: commit rc=%d pa=%llx stride=%u\n",
+                      frc,(unsigned long long)flipPa,flipStride);
+            }
+        } else if(mapping && mapping->getVirtualAddress() && mapping->getLength()) {
             flush_dcache((vm_offset_t)mapping->getVirtualAddress(),(unsigned)mapping->getLength(),FALSE);
             __asm__ volatile("dsb sy" ::: "memory");
         }
@@ -224,6 +256,7 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
     switch(op) {
     case NGP_METHOD_MODE:
         if(inSize || !out || outSize!=sizeof(NGPMode))return kIOReturnBadArgument;
+        p->ensureFlipTarget();
         memcpy(out,&p->mode,sizeof(NGPMode));return kIOReturnSuccess;
     case NGP_METHOD_WAIT_SWAP: {
         if(!in || inSize!=sizeof(NGPWait) || !out || outSize!=sizeof(NGPSwap))return kIOReturnBadArgument;
@@ -243,6 +276,11 @@ IOReturn NativeGOPPresenter::handoffCall(uint32_t op,task_t task,const void *in,
 IOMemoryDescriptor *NativeGOPPresenter::handoffMemory() {
     NativeGOPPresenter *p=gHandoff;
     if(!p || !p->gpuMode || !p->online || !p->mapping)return nullptr;
+    p->ensureFlipTarget();
+    if(p->flipActive && p->flipDesc) {
+        p->flipDesc->retain();
+        return p->flipDesc;
+    }
     IOMemoryDescriptor *memory=p->mapping->getMemoryDescriptor();
     if(memory)memory->retain();
     return memory;

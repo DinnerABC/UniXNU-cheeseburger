@@ -139,14 +139,14 @@ static bool allocTable(uint64_t &pa,volatile uint64_t *&va){
 }
 static void cleanTable(volatile uint64_t *v){flush_dcache((vm_offset_t)v,4096,FALSE);}
 struct Tbl {uint64_t pa;volatile uint64_t *va;};
-static Tbl gTables[32];static unsigned gTableCount=0;
+static Tbl gTables[512];static unsigned gTableCount=0;
 static volatile uint64_t *findTable(uint64_t pa){
  for(unsigned i=0;i<gTableCount;++i)if(gTables[i].pa==pa)return gTables[i].va;
  return nullptr;
 }
 static bool ensureTable(uint64_t &pa,volatile uint64_t *&va){
  if(!allocTable(pa,va))return false;
- if(gTableCount>=32)return false;
+ if(gTableCount>=512)return false;
  gTables[gTableCount++]={pa,va};return true;
 }
 static bool mapPage(uint64_t iova,uint64_t pa){

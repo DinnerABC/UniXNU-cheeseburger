@@ -186,6 +186,16 @@ extern "C" int native_legacy_scanout_flip(uint64_t pa,uint32_t stride,uint32_t w
  flippath::restore(flippath::gopAddr,flippath::gopStride);
  return 0;
 }
+extern "C" int native_legacy_flip_commit(uint64_t pa,uint32_t stride,uint32_t width,uint32_t height){
+ PE_Video v={};
+ if(PE_current_console(&v)||!v.v_baseAddr||(v.v_baseAddr>>32))return -1;
+ if(!pa||(pa>>32)||!stride||!width||!height||stride<uint64_t(width)*4)return -2;
+ if(!flippath::prepare(uint32_t(v.v_baseAddr)))return -3;
+ if((uint32_t)pa==flippath::lastAddr)return 0;
+ if(!flippath::commit(uint32_t(pa),stride))return -4;
+ flippath::lastAddr=(uint32_t)pa;
+ return 0;
+}
 // Swaps retired when the GPU client took the frame (before its copy finished), and copies that then failed after such a retirement.
 extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_failures;}
 // Display refresh tick (boot-arg sheng-vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)

@@ -300,7 +300,11 @@ static void *cb_scanout_thread(void *raw) {
                     swap.format,
                 });
                 const uint64_t t1 = mach_absolute_time();
-                if (tb.denom) totalMs += ((t1 - t0) * tb.numer / tb.denom) / 1000000ull;
+                uint64_t curMs = 0;
+                if (tb.denom) {
+                    curMs = ((t1 - t0) * tb.numer / tb.denom) / 1000000ull;
+                    totalMs += curMs;
+                }
 
                 NGPComplete done{swap.sequence, r == kOk ? 0u : 0xe00002bcu, 0};
                 const int crc = cb_transport_call(&ctx, NGP_METHOD_COMPLETE_SWAP, &done, sizeof(done), nullptr, 0);
@@ -315,9 +319,9 @@ static void *cb_scanout_thread(void *raw) {
 
                 if ((frames >= 1 && frames <= 4) || (frames > 0 && (frames % 10) == 0) || (r != kOk && failures <= 4)) {
                     char msg[64];
-                    snprintf(msg, sizeof(msg), "SF_GO PF f=%llu r=%d d=%u/%u avg=%llums",
+                    snprintf(msg, sizeof(msg), "SF_GO PF f=%llu r=%d cur=%llums avg=%llums",
                              (unsigned long long)frames, static_cast<int>(r),
-                             presenter.lastDirtyRows(), scanout.height,
+                             (unsigned long long)curMs,
                              (unsigned long long)((frames + failures) ? totalMs / (frames + failures) : 0));
                     cb_scanout_meta(&ctx, msg);
                 }

@@ -314,6 +314,13 @@ static int flipPreallocate(void){
  IOLog("CB GPU flip: no low contiguous 8 MiB frame\n");
  return -1;
 }
+extern "C" IOBufferMemoryDescriptor *cheeseburger_gpu_flip_buf(uint64_t *pa,uint32_t *stride,uint32_t *bytes){
+ if(!gFlipBuf||!gFlipPa)return nullptr;
+ if(pa)*pa=gFlipPa;
+ if(stride)*stride=FlipPitch;
+ if(bytes)*bytes=FlipBytes;
+ return gFlipBuf;
+}
 static uint64_t gRingGva=0,gFenceGva=0;
 static uint32_t gRingWords=0,gFenceSeq=0;
 static IOLock *gSubmitLock=nullptr;
