@@ -43,6 +43,8 @@ extern "C" void native_legacy_retirement_observed(IOService *);
 extern "C" int cheeseburger_dpu_smmu_identity(uint64_t,uint32_t);
 extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t,uint32_t);
 extern "C" bool cheeseburger_dpu_smmu_is_persistent(void);
+extern "C" void cheeseburger_dpu_smmu_disable_persistent(void);
+extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out);
 extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(IOMemoryDescriptor *,uint64_t,uint32_t *);
 extern volatile uint32_t native_adreno_dpu[16];
 extern "C" volatile uint64_t native_adreno_service_stats[20] __attribute__((weak_import));
@@ -578,6 +580,19 @@ public:
                 if(flipHitLogs<4){++flipHitLogs;
                     IOLog("CB DISP flip HIT pipe=%x ctl=%d gop=%x last=%x stride=%llu\n",
                           flippath::pipeOff,flippath::ctl,flippath::gopAddr,flippath::lastAddr,(unsigned long long)sourceStride);
+                    if(cheeseburger_dpu_smmu_is_persistent()){
+                        IOSleep(100);
+                        uint32_t dg[10]={};
+                        cheeseburger_dpu_smmu_diag(dg);
+                        const uint32_t cur=flippath::rd(flippath::pipeOff+0xa4);
+                        IOLog("CB DISP smmu2 diag fsr=%x far=%x/%x fsynr=%x cb=%x ttbr=%x l1=%x l2=%x l3=%x/%x cur=%x\n",
+                              dg[0],dg[1],dg[2],dg[3],dg[4],dg[5],dg[6],dg[7],dg[8],dg[9],cur);
+                        if(dg[0]&0xc00001feu){
+                            IOLog("CB DISP smmu2 FAULT -> disable & restore GOP\n");
+                            cheeseburger_dpu_smmu_disable_persistent();
+                            flippath::restore(flippath::gopAddr,flippath::gopStride);
+                        }
+                    }
                 }
                 if(&cb_disp[0])++cb_disp[126];
                 shadowValid=false;transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,length);finishTransfer(request);return;

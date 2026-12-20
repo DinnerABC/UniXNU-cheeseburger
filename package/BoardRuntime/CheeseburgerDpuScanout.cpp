@@ -178,6 +178,7 @@ uint64_t *gPersTables = nullptr;
 uint32_t gPersCb = 0;
 unsigned gPersOas = 36;
 unsigned gPersNextSlot = 0;
+unsigned gPersLastSlot = 0;
 IOLock *gPersLock = nullptr;
 bool gPersActive = false;
 
@@ -202,6 +203,30 @@ bool persTlbFlush(uint32_t cb) {
 
 extern "C" bool cheeseburger_dpu_smmu_is_persistent(void) {
  return gPersActive;
+}
+
+extern "C" void cheeseburger_dpu_smmu_disable_persistent(void) {
+ gPersActive = false;
+}
+
+extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
+ if (!out) return;
+ for (unsigned i = 0; i < 10; ++i) out[i] = 0;
+ if (!gV || !gPersCb) return;
+ out[0] = rd(gPersCb + 0x58); // FSR
+ out[1] = rd(gPersCb + 0x60); // FAR lo
+ out[2] = rd(gPersCb + 0x64); // FAR hi
+ out[3] = rd(gPersCb + 0x68); // FSYNR0
+ out[4] = rd(gPersCb + 0x0);  // CB SCTLR
+ out[5] = rd(gPersCb + 0x20); // CB TTBR0 lo
+ if (gPersTables) {
+  const unsigned slotEntries = kPersSlotTables * 512;
+  const uint64_t l3e = gPersTables[1024 + size_t(gPersLastSlot) * slotEntries];
+  out[6] = uint32_t(gPersTables[0]);
+  out[7] = uint32_t(gPersTables[(kPersWindow >> 21) + size_t(gPersLastSlot) * kPersSlotTables]);
+  out[8] = uint32_t(l3e);
+  out[9] = uint32_t(l3e >> 32);
+ }
 }
 
 extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t gopBytes) {
@@ -401,6 +426,7 @@ extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
  IOLockUnlock(gPersLock);
  if (!synced) return 0;
 
+ gPersLastSlot = slot;
  gPersNextSlot = (slot + 1) % kPersSlots;
  if (outSlot) *outSlot = slot;
  return kPersWindow + slot * kPersSlotBytes;
