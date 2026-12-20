@@ -87,13 +87,16 @@ int cheeseburger_gpu_smmu_atos(uint64_t,uint64_t *,volatile uint64_t *);
 int cheeseburger_gpu_smmu4k_active(void);
 int cheeseburger_gpu_engine_copy_test(uint64_t);
 int cheeseburger_gpu_engine_late_test(void);
+IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize);
+IOMemoryDescriptor *native_gop_handoff_memory(void);
 
 void flush_dcache(vm_offset_t,unsigned,boolean_t);
 void pmap_set_cache_attributes(ppnum_t,unsigned int);
 }
 
 namespace {
-enum : uint32_t {OpenType=0x4147, TelemetryOpenType=0x4148, BoTokenBase=0x100, MaxBo=64, AbiInputBits=36, AbiOutputBits=36};
+enum : uint32_t {OpenType=0x4147, TelemetryOpenType=0x4148, BoTokenBase=0x100, MaxBo=64, AbiInputBits=36, AbiOutputBits=36,
+    NativeAdrenoHandoffBase=0x7000, NativeAdrenoHandoffLast=0x7003, NativeAdrenoScanoutType=0x5343};
 IOService *gService=nullptr;
 IOLock *gGateLock=nullptr;
 CheeseburgerGpu::ClientGate gGate;
@@ -649,6 +652,16 @@ IOReturn AGXDeviceUserClient::clientClose() {
 }
 IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) {
     if(memory)*memory=nullptr;
+    if(type==NativeAdrenoScanoutType){
+        if(!abi_&&!telemetry_)return kIOReturnUnsupported;
+        if(!memory||!options)return kIOReturnBadArgument;
+        IOMemoryDescriptor *scanout=native_gop_handoff_memory();
+        if(!scanout)return kIOReturnNotReady;
+        scanout->retain();
+        *memory=scanout;
+        *options=kIOMapAnywhere|kIOMapInhibitCache;
+        return kIOReturnSuccess;
+    }
     if(!abi_)return kIOReturnUnsupported;
     if(!memory||!options||!lock_)return kIOReturnBadArgument;
     IOLockLock(lock_);
@@ -1065,7 +1078,12 @@ IOReturn AGXDeviceUserClient::waitFence(const NativeAdrenoAbiWaitFence &w) {
     return rc?kIOReturnTimeout:kIOReturnSuccess;
 }
 IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size) {
-    if(!live_||!lock_)return kIOReturnNotReady;
+    if(!live_)return kIOReturnNotReady;
+    if(method>=NativeAdrenoHandoffBase&&method<=NativeAdrenoHandoffLast){
+        return native_gop_handoff_call(method-NativeAdrenoHandoffBase,current_task(),
+            input,input_size,output,output_size);
+    }
+    if(!lock_)return kIOReturnNotReady;
     if(cheeseburger_gpu_engine_failed())return kIOReturnNotReady;
     native_adreno_service_stats[15]=native_adreno_service_stats[15]+1;
     native_adreno_service_stats[11]=method;
@@ -1254,24 +1272,28 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
 }
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *,OSObject *target,void *reference) {
-    // Telemetry clients (0x4148) may only report metadata; observer clients
-    // see no ABI; only the 0x4147 client owns the ring, BOs and mappings.
-    if(telemetry_){
-        if(selector!=NativeAdrenoMethodSetMetadata)return kIOReturnUnsupported;
-    }else if(!abi_)return kIOReturnUnsupported;
-    // Turnip's Darwin backend reaches the ABI through one admitted selector:
-    // a struct call whose first two words are {'NTNL', method}. The probe
-    // (method 0xffffffff) answers success for every selector the sandbox lets
-    // through; a real call carries the method's own record after the header.
+    // Turnip's Darwin backend and the GPU scanout hand-off (0x7000..0x7003)
+    // reach the ABI through one admitted selector: a struct call whose first
+    // two words are {'NTNL', method}. Telemetry clients (0x4148) admit the
+    // probe (0xffffffff) and hand-off calls without taking the 0x4147 slot.
     if(arguments&&arguments->structureInput&&arguments->structureInputSize>=8){
         const uint32_t *h=(const uint32_t*)arguments->structureInput;
         if(h[0]==0x4e544e4cu){
-            native_adreno_tunnel[0]=native_adreno_tunnel[0]+1;
-            if(h[1]==0xffffffffu){native_adreno_tunnel[1]=native_adreno_tunnel[1]+1;return kIOReturnSuccess;}
-            return run(h[1],(const uint8_t*)arguments->structureInput+8,
-                arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
+            const bool isHandoff=(h[1]==0xffffffffu)||(h[1]>=NativeAdrenoHandoffBase&&h[1]<=NativeAdrenoHandoffLast);
+            if(abi_||(telemetry_&&isHandoff)){
+                native_adreno_tunnel[0]=native_adreno_tunnel[0]+1;
+                if(h[1]==0xffffffffu){native_adreno_tunnel[1]=native_adreno_tunnel[1]+1;return kIOReturnSuccess;}
+                return run(h[1],(const uint8_t*)arguments->structureInput+8,
+                    arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
+            }
+            return kIOReturnUnsupported;
         }
     }
+    // Telemetry clients (0x4148) may only report metadata outside the hand-off
+    // tunnel; observer clients see no ABI; only 0x4147 owns the ring and BOs.
+    if(telemetry_){
+        if(selector!=NativeAdrenoMethodSetMetadata)return kIOReturnUnsupported;
+    }else if(!abi_)return kIOReturnUnsupported;
     static const IOExternalMethodDispatch table[]={
         {&action,0,0,0,sizeof(NativeAdrenoAbiParams)},
         {&action,0,sizeof(NativeAdrenoAbiBoAlloc),0,sizeof(NativeAdrenoAbiBoAllocReply)},

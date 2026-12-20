@@ -156,10 +156,13 @@ def main() -> int:
     nmv2_mm = NATIVEMETAL / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
     air_dir = NATIVEMETAL / "cpp/air-to-nir"
     backend_cpp = DEVICE / "package/Userland/NativeMetalV2A540Backend.cpp"
+    scanout_mm = DEVICE / "package/Userland/CheeseburgerGpuScanout.mm"
     if not nmv2_mm.is_file():
         sys.exit(f"missing upstream NativeAdrenoMetalV2.mm at {nmv2_mm}")
     if not backend_cpp.is_file():
         sys.exit(f"missing NativeMetalV2A540Backend.cpp at {backend_cpp}")
+    if not scanout_mm.is_file():
+        sys.exit(f"missing CheeseburgerGpuScanout.mm at {scanout_mm}")
 
     air_srcs = [
         "mtlb_parser.cpp",
@@ -210,6 +213,7 @@ def main() -> int:
         tmp_dir = Path(tmp)
         nmv2_obj = tmp_dir / "NativeAdrenoMetalV2.o"
         backend_obj = tmp_dir / "NativeMetalV2A540Backend.o"
+        scanout_obj = tmp_dir / "CheeseburgerGpuScanout.o"
         air_objs = [tmp_dir / f"{fname}.o" for fname in air_srcs]
 
         compile_jobs: list[list[str]] = [
@@ -262,6 +266,25 @@ def main() -> int:
                 str(backend_cpp),
                 "-o",
                 str(backend_obj),
+            ],
+            [
+                "xcrun",
+                "clang++",
+                "-target",
+                "arm64-apple-ios16.0",
+                "-isysroot",
+                sdk,
+                "-std=c++17",
+                "-O2",
+                "-fobjc-arc",
+                "-Wall",
+                "-Wextra",
+                "-I",
+                str(DEVICE / "package/BoardRuntime"),
+                "-c",
+                str(scanout_mm),
+                "-o",
+                str(scanout_obj),
             ],
         ]
         for fname, obj in zip(air_srcs, air_objs):
@@ -317,6 +340,7 @@ def main() -> int:
                 str(nmv2_obj),
                 *(str(o) for o in air_objs),
                 str(backend_obj),
+                str(scanout_obj),
                 *(str(lib) for lib in mesa_archives),
                 "-lz",
                 "-lm",
