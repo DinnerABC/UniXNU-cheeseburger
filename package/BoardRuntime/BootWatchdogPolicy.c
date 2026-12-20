@@ -41,6 +41,8 @@ static const char cb_lite_jobs[]=
  "com.apple.SeymourServices.fitcored,com.apple.fitness.fitcored,"
  "com.apple.adprivacyd,com.apple.ap.adprivacyd,com.apple.adtrackingd,"
  "com.apple.geod,com.apple.backupd,com.apple.suggestd,"
+ "com.apple.metrickitd,com.apple.remotemanagementd,com.apple.betaenrollmentd,"
+ "com.apple.powerdatad,com.apple.fitnesscoachingd,com.apple.healthappd,"
  "com.apple.NanoUniverse.AegirProxyApp.AegirPoster,com.apple.NanoUniverse.AegirProxyApp";
 static char cb_policy_buf[4096];
 
