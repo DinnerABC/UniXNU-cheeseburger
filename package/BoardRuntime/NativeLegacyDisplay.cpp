@@ -598,6 +598,12 @@ public:
                     }
                 }
                 if(&cb_disp[0])++cb_disp[126];
+                static uint32_t stepFlipDone=0;
+                if(!__atomic_exchange_n(&stepFlipDone,1,__ATOMIC_ACQ_REL)){
+                    if(&p8_fb_checkpoint_square)p8_fb_checkpoint_square(4,0xffffffffU);
+                    if(&p8_fb_ui_takeover)p8_fb_ui_takeover();
+                    if(&cheeseburger_bootlog_step)cheeseburger_bootlog_step("fb_kick_done");
+                }
                 shadowValid=false;transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,length);finishTransfer(request);return;
             }
             if(!flippath::pinnedAddr) {
