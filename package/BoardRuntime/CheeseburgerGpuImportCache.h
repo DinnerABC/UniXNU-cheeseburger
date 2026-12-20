@@ -30,17 +30,38 @@ template <class Segment, class Maintain>
 inline int maintainImportedPages(uint64_t bytes, uint64_t ramBase, uint64_t ramBytes,
                                  Segment segment, Maintain maintain) {
     if (!bytes || (bytes&4095) || !ramBytes || ramBytes>UINT64_MAX-ramBase) return -1;
-    // Validate every page before any cache operation can change ownership.
-    for (uint64_t offset=0;offset<bytes;offset+=4096) {
+    // Validate every contiguous run before any cache operation can change ownership.
+    for (uint64_t offset=0;offset<bytes;) {
         uint64_t length=0,physical=segment(offset,length);
-        if (!physical || (physical&4095) || length<4096 || physical<ramBase ||
-            physical-ramBase>=ramBytes || 4096>ramBytes-(physical-ramBase)) return -1;
+        uint64_t run=length&~UINT64_C(4095);
+        if (run>bytes-offset) run=bytes-offset;
+        if (!physical || (physical&4095) || run<4096 || physical<ramBase ||
+            physical-ramBase>=ramBytes || run>ramBytes-(physical-ramBase)) return -1;
+        offset+=run;
     }
-    for (uint64_t offset=0;offset<bytes;offset+=4096) {
+    // Coalesce adjacent physical runs so NativeAdrenoMaintainPhysicalPages batches
+    // barrier pairs instead of taking preemption/dsb overhead per 4 KB page.
+    uint64_t pendingStart=0,pendingBytes=0;
+    for (uint64_t offset=0;offset<bytes;) {
         uint64_t length=0,physical=segment(offset,length);
-        if (!physical || (physical&4095) || length<4096 || physical<ramBase ||
-            physical-ramBase>=ramBytes || 4096>ramBytes-(physical-ramBase)) return -1;
-        const int status=maintain(physical,4096);
+        uint64_t run=length&~UINT64_C(4095);
+        if (run>bytes-offset) run=bytes-offset;
+        if (!physical || (physical&4095) || run<4096 || physical<ramBase ||
+            physical-ramBase>=ramBytes || run>ramBytes-(physical-ramBase)) return -1;
+        if (pendingBytes && pendingStart+pendingBytes==physical && pendingBytes<=UINT64_MAX-run) {
+            pendingBytes+=run;
+        } else {
+            if (pendingBytes) {
+                const int status=maintain(pendingStart,pendingBytes);
+                if (status) return status;
+            }
+            pendingStart=physical;
+            pendingBytes=run;
+        }
+        offset+=run;
+    }
+    if (pendingBytes) {
+        const int status=maintain(pendingStart,pendingBytes);
         if (status) return status;
     }
     return 0;

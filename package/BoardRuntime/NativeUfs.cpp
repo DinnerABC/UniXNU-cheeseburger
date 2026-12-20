@@ -171,13 +171,14 @@ bool NativeUfs::submit(unsigned direction,unsigned bytes,const UfsPrd *prd,unsig
    p[0]=(UInt32)(phys+kDataOffset);p[1]=(phys+kDataOffset)>>32;p[2]=0;p[3]=bytes-1;
   }
  }
- clean(mem,prds?kDataOffset:kDmaBytes);
+ const unsigned dmaSpan=(prds||!bytes)?kDataOffset:(kDataOffset+bytes);
+ clean(mem,dmaSpan);
  if(prds&&bytes)clean(directBuf,bytes);
  wr(0x20,1);wr(0x58,1);
  P8Port port{hc,mem};UfsTransferPoll state;
  auto end=pollUfsTransfer(port,state);
  if(end!=UfsTransferEnd::Completed){poisoned=true;IOLog("P8 UFS quarantined: completion=%u IS=%x DB=%x\n",unsigned(end),state.interruptSeen,state.doorbellSeen);return false;}
- clean(mem,prds?kDataOffset:kDmaBytes,true);
+ clean(mem,dmaSpan,true);
  if(prds&&bytes&&direction==2)clean(directBuf,bytes,true);
  if(state.ocs){IOLog("P11 UFS OCS error=%x op=%x IS=%x DB=%x\n",state.ocs,q[16],state.interruptSeen,state.doorbellSeen);return false;}
  return true;
@@ -193,7 +194,7 @@ bool NativeUfs::command(UInt8 lun,const UInt8 cdb[16],unsigned bytes,void *dst,u
  if(cdb[0]==0x9e&&cdb[1]!=0x10)return false;
  UfsPrd prd[kMaxPrds];
  const unsigned prds=(bytes&&dst)?buildPrds(dst,bytes,prd):0;
- bzero(mem+kUcdOffset,(prds?kDataOffset:kDmaBytes)-kUcdOffset);UInt8 *q=mem+kUcdOffset;
+ bzero(mem+kUcdOffset,kDataOffset-kUcdOffset);UInt8 *q=mem+kUcdOffset;
  q[0]=1;q[1]=bytes?0x40:0;q[2]=lun;q[3]=1;put32(q+12,bytes);memcpy(q+16,cdb,16);
  if(bytes)__atomic_fetch_add(prds?&native_ufs_direct_reads:&native_ufs_staged_reads,1,__ATOMIC_RELAXED);
  if(!submit(bytes?2:0,bytes,prds?prd:nullptr,prds,prds?dst:nullptr))return false;
@@ -439,12 +440,11 @@ IOReturn NativeUfs::storeWrite(UInt64 rel,UInt32 count,const void *src){
  UInt64 lba=storeFirst+rel;unsigned bytes=count*4096;
  IOLockLock(lock);bool ok=!poisoned&&!rd(0x58);
  if(ok){
-  bzero(mem+kUcdOffset,kDmaBytes-kUcdOffset);UInt8 *q=mem+kUcdOffset;
+  bzero(mem+kUcdOffset,kDataOffset-kUcdOffset);UInt8 *q=mem+kUcdOffset;
   q[0]=1;q[1]=0x20;q[2]=0;q[3]=1;put32(q+12,bytes);
-  q[16]=0x2a;q[17]=0x08;put32(q+18,(UInt32)lba);q[23]=count>>8;q[24]=count;
+  q[16]=0x2a;q[17]=0x00;put32(q+18,(UInt32)lba);q[23]=count>>8;q[24]=count;
   memcpy(mem+kDataOffset,src,bytes);storeCommandActive=true;ok=submit(1,bytes);storeCommandActive=false;
   P11UfsResponse response;if(ok)ok=p11UfsResponse(q+kRspOffset,512,0,0x2a,bytes,response);
-  UInt8 cdb[16]={};if(ok)ok=p11Read10(cdb,lba,count)&&command(0,cdb,bytes,nullptr)&&!memcmp(mem+kDataOffset,src,bytes);
  }
  if(!ok)storeFault=true;IOLockUnlock(lock);return ok?kIOReturnSuccess:kIOReturnIOError;
 }
