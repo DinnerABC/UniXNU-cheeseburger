@@ -7,7 +7,7 @@
 //     +0x1150 + 32*i LUT row i (i=0..39): +0 index, +4 freq (src[27:26], cores[18:16], l[7:0]),
 //                                         +8 volt (mv[11:0]), +12 override, +20 spare
 //     +0x1f10 PERF_STATE_DESIRED (write validated quad-core LUT index)
-//   APCS read-only PLL/RCGR diagnostics: 0x17810000 (Silver), 0x17910000 (Gold), size 0x8000
+//   APCS PLL/RCGR registers: 0x17910000 (Silver/pwrcl), 0x17810000 (Gold/perfcl), size 0x8000
 //     +0x1050 rcgr-cmd, +0x1054 rcgr-cfg, +0x6000 pll-mode, +0x6004 pll-l, +0x602c pll-status
 //
 // Boot-arg `cheeseburger-cpufreq=<mode>`:
@@ -31,7 +31,7 @@ void cheeseburger_cpufreq_poll(void);
 namespace {
 constexpr uint64_t kOsmBase = 0x179c0000ULL;
 constexpr uint32_t kOsmSize = 0x4000;
-constexpr uint64_t kApcsBase[2] = {0x17810000ULL, 0x17910000ULL};
+constexpr uint64_t kApcsBase[2] = {0x17910000ULL, 0x17810000ULL};
 constexpr uint32_t kApcsSize = 0x8000;
 constexpr uint32_t kXoHz = 19200000U;
 constexpr uint32_t kGpllHalfHz = 300000000U;
@@ -80,6 +80,12 @@ static inline uint32_t apcsRd(unsigned c, uint32_t off) {
     uint32_t v = gApcs[c][off / 4];
     __asm__ volatile("dmb sy" ::: "memory");
     return v;
+}
+static inline void apcsWr(unsigned c, uint32_t off, uint32_t v) {
+    if (!gApcs[c]) return;
+    __asm__ volatile("dsb sy" ::: "memory");
+    gApcs[c][off / 4] = v;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static uint32_t rowHz(unsigned c, uint32_t idx) {
@@ -249,10 +255,33 @@ extern "C" void cheeseburger_cpufreq_probe(void) {
     for (unsigned c = 0; c < 2; ++c) {
         gCluster[c].votedIdx = -1;
         IODeviceMemory *am = IODeviceMemory::withRange(kApcsBase[c], kApcsSize);
-        gApcsMap[c] = am ? am->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly) : nullptr;
+        gApcsMap[c] = am ? am->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
         OSSafeReleaseNULL(am);
         gApcs[c] = gApcsMap[c] ? reinterpret_cast<volatile uint32_t *>(gApcsMap[c]->getVirtualAddress()) : nullptr;
         readApcsDiag(c);
+    }
+
+    // Safe Gold RCGR switch: if XBL left Gold (c1=0x17810000) parked on GPLL0 300 MHz (cfg=0x403)
+    // while its own PLL is already enabled (mode=7) & locked (st&0x10000) at safe boot L (0x10..0x40),
+    // switch mux to PLL_MAIN_SEL (cfg=0x301) via RCG_UPDATE (cmd=0x3 -> 0x2) per clock-osm.c.
+    if (gMode >= 3 && gApcs[1]) {
+        const ClusterState &g = gCluster[1];
+        if (g.apcsRcgrCfg == 0x403U && g.apcsPllMode == 7U &&
+            (g.apcsPllStatus & 0x10000U) != 0U && g.apcsPllL >= 0x10U && g.apcsPllL <= 0x40U) {
+            const uint32_t preCfg = g.apcsRcgrCfg;
+            const uint32_t preCmd = g.apcsRcgrCmd;
+            apcsWr(1, 0x1054U, 0x301U);
+            apcsWr(1, 0x1050U, 0x3U);
+            bool ok = false;
+            for (unsigned i = 0; i < 1000; ++i) {
+                if ((apcsRd(1, 0x1050U) & 1U) == 0U) { ok = true; break; }
+                IODelay(1);
+            }
+            readApcsDiag(1);
+            IOLog("CB CPUFREQ c1 rcgr switch: %x/%x->%x/%x ok=%u L=%x pll=%uMHz\n",
+                  preCfg, preCmd, gCluster[1].apcsRcgrCfg, gCluster[1].apcsRcgrCmd,
+                  ok ? 1U : 0U, gCluster[1].apcsPllL, (gCluster[1].apcsPllL * 192U) / 10U);
+        }
     }
 
     cheeseburger_cpufreq_stage = gOsm ? 1 : 0xff;
@@ -270,6 +299,15 @@ extern "C" void cheeseburger_cpufreq_probe(void) {
         IOLog("CB CPUFREQ c%u raw: osmEn=%x osmDes=%x cmd=%x cfg=%x mode=%x L=%x st=%x\n",
               c, st.osmEnRaw, st.osmDesiredRaw, st.apcsRcgrCmd, st.apcsRcgrCfg,
               st.apcsPllMode, st.apcsPllL, st.apcsPllStatus);
+        if (gOsm) {
+            const uint32_t b = osmBase(c);
+            IOLog("CB CPUFREQ c%u osm: lut0=%x/%x/%x lut1=%x/%x/%x s0=%x s16=%x s17=%x s33=%x s82=%x s83=%x fsm=%x cc0=%x\n",
+                  c, osmRd(b + 0x1150U), osmRd(b + 0x1154U), osmRd(b + 0x1158U),
+                  osmRd(b + 0x1170U), osmRd(b + 0x1174U), osmRd(b + 0x1178U),
+                  osmRd(b + 0x300U), osmRd(b + 0x340U), osmRd(b + 0x344U),
+                  osmRd(b + 0x384U), osmRd(b + 0x448U), osmRd(b + 0x44cU),
+                  osmRd(b + 0x1070U), osmRd(b + 0x100cU));
+        }
     }
 }
 
