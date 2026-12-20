@@ -138,15 +138,43 @@ public:
         // until A540 hardware GPU blit/compute scanout is implemented.
         uint8_t *dst = static_cast<uint8_t *>(scanout_.base);
         const uint8_t *src = static_cast<const uint8_t *>(frame.base);
-        if (frame.stride == scanout_.stride) {
-            memcpy(dst, src, frame.stride * (frame.height - 1) + row);
+        const size_t shadowBytes = static_cast<size_t>(frame.height) * row;
+        bool fullCopy = false;
+        if (!shadow_ || shadowBytes_ != shadowBytes || shadowScanout_ != scanout_.base) {
+            free(shadow_);
+            shadow_ = static_cast<uint8_t *>(malloc(shadowBytes));
+            shadowBytes_ = shadow_ ? shadowBytes : 0;
+            shadowScanout_ = scanout_.base;
+            fullCopy = true;
+        }
+        uint32_t dirtyRows = 0;
+        if (!shadow_ || fullCopy) {
+            for (uint32_t y = 0; y < frame.height; ++y) {
+                const uint8_t *sr = src + static_cast<size_t>(y) * frame.stride;
+                uint8_t *dr = dst + static_cast<size_t>(y) * scanout_.stride;
+                memcpy(dr, sr, row);
+                if (shadow_) memcpy(shadow_ + static_cast<size_t>(y) * row, sr, row);
+            }
+            dirtyRows = frame.height;
         } else {
             for (uint32_t y = 0; y < frame.height; ++y) {
-                memcpy(dst + static_cast<size_t>(y) * scanout_.stride,
-                       src + static_cast<size_t>(y) * frame.stride,
-                       row);
+                const uint8_t *sr = src + static_cast<size_t>(y) * frame.stride;
+                uint8_t *sh = shadow_ + static_cast<size_t>(y) * row;
+                if (memcmp(sh, sr, row) == 0) continue;
+                // Narrow to the tight 16-byte-aligned dirty span within the row.
+                size_t first = 0;
+                while (first + 16 <= row && memcmp(sh + first, sr + first, 16) == 0) first += 16;
+                size_t last = row;
+                while (last >= first + 16 && memcmp(sh + last - 16, sr + last - 16, 16) == 0) last -= 16;
+                if (last > first) {
+                    uint8_t *dr = dst + static_cast<size_t>(y) * scanout_.stride;
+                    memcpy(dr + first, sr + first, last - first);
+                    memcpy(sh + first, sr + first, last - first);
+                    ++dirtyRows;
+                }
             }
         }
+        lastDirtyRows_ = dirtyRows;
         __asm__ volatile("dsb sy" ::: "memory");
         return kOk;
     }
@@ -201,6 +229,12 @@ private:
     bool ready_ = false;
     Source sources_[kSources] = {};
     uint64_t uses_ = 0;
+    uint8_t *shadow_ = nullptr;
+    size_t shadowBytes_ = 0;
+    void *shadowScanout_ = nullptr;
+    uint32_t lastDirtyRows_ = 0;
+public:
+    uint32_t lastDirtyRows() const { return lastDirtyRows_; }
 };
 
 struct WorkerArgs {
@@ -316,9 +350,9 @@ static void *cb_scanout_thread(void *raw) {
 
                 if ((frames >= 1 && frames <= 4) || (frames > 0 && (frames % 10) == 0) || (r != kOk && failures <= 4)) {
                     char msg[64];
-                    snprintf(msg, sizeof(msg), "SF_GO PF f=%llu fail=%llu r=%d avg=%llums",
-                             (unsigned long long)frames, (unsigned long long)failures,
-                             static_cast<int>(r),
+                    snprintf(msg, sizeof(msg), "SF_GO PF f=%llu r=%d d=%u/%u avg=%llums",
+                             (unsigned long long)frames, static_cast<int>(r),
+                             presenter.lastDirtyRows(), scanout.height,
                              (unsigned long long)((frames + failures) ? totalMs / (frames + failures) : 0));
                     cb_scanout_meta(&ctx, msg);
                 }

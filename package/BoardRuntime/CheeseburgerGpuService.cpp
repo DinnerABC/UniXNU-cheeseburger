@@ -293,7 +293,7 @@ class AGXDeviceUserClient : public IOUserClient {
         bool mapped=false,cpuMapped=false;
         // An imported BO wraps the caller's own pages; a BO may therefore be
         // several physically contiguous runs that are mapped one by one.
-        bool imported=false,completeFailed=false;
+        bool imported=false,completeFailed=false,publishedOnce=false;
         CheeseburgerGpu::ImportedCacheState cache{};
         BoSpan spans[64]={};
         unsigned spanCount=0;
@@ -683,7 +683,9 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     // non-cacheable, so the client gets an uncached view of the same
     // descriptor. Returning the same descriptor instance matters:
     // IOConnectUnmapMemory64 asks for it again to find the mapping.
-    unsigned wc=1;
+    // Default back to kIOMapInhibitCache (matching R39, 85+ submits freeze-free);
+    // cheeseburger-gpu-wc=1 remains opt-in after R42 froze at sec=90.
+    unsigned wc=0;
     PE_parse_boot_argn("cheeseburger-gpu-wc",&wc,sizeof wc);
     bo->desc->retain();
     *memory=bo->desc;
@@ -949,10 +951,15 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         if(!bo.desc||bo.completeFailed||bo.cache.failed)return kIOReturnNotReady;
         if(acquire&&(!bo.cache.pending||bo.cache.fence!=fence))continue;
         const bool gpuWritable=(bo.permissions&2u)!=0;
+        static unsigned skipRoPub=1;
+        static bool skipRoPubRead=false;
+        if(!skipRoPubRead){skipRoPubRead=true;PE_parse_boot_argn("cheeseburger-gicache-skip-ro-pub",&skipRoPub,sizeof skipRoPub);}
         const bool skipAcquire=acquire&&!gpuWritable;
+        const bool skipPublish=!acquire&&!gpuWritable&&skipRoPub&&bo.publishedOnce;
+        const bool skipOp=skipAcquire||skipPublish;
         uint64_t maintainedBytes=0;
         auto maintain=[&](){
-            if(skipAcquire)return 0;
+            if(skipOp)return 0;
             const NativeAdrenoCacheOperation op=acquire?NativeAdrenoInvalidate:
                 (gpuWritable?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
             // Match sheng's NativeAdrenoMemory::maintainImported(): imported
@@ -1007,8 +1014,9 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         const int rc=acquire?CheeseburgerGpu::acquireImportedBuffer(bo.cache,fence,maintain):
             CheeseburgerGpu::publishImportedBuffer(bo.cache,holds,maintain);
         if(rc){native_adreno_import_cache[3]=native_adreno_import_cache[3]+1;return kIOReturnIOError;}
+        if(!acquire&&!gpuWritable)bo.publishedOnce=true;
         native_adreno_import_cache[acquire?1:0]=native_adreno_import_cache[acquire?1:0]+1;
-        if(!skipAcquire)native_adreno_import_cache[2]=native_adreno_import_cache[2]+maintainedBytes;
+        if(!skipOp)native_adreno_import_cache[2]=native_adreno_import_cache[2]+maintainedBytes;
     }
     return kIOReturnSuccess;
 }
@@ -1017,12 +1025,8 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
         return kIOReturnBadArgument;
     if(gRetireLock){IOLockLock(gRetireLock);sweepJobsLocked();IOLockUnlock(gRetireLock);}
     if(s.wait_fence){
-        const uint64_t waitTimeout=s.wait_timeout_ns?s.wait_timeout_ns:1000000000ull;
-        IOLockUnlock(lock_);
-        const int wrc=cheeseburger_gpu_engine_wait(uint32_t(s.wait_fence),waitTimeout);
-        IOLockLock(lock_);
-        if(!live_||!bos_)return kIOReturnNotReady;
-        if(wrc)return kIOReturnTimeout;
+        if(cheeseburger_gpu_engine_wait(uint32_t(s.wait_fence),s.wait_timeout_ns?s.wait_timeout_ns:1000000000ull))
+            return kIOReturnTimeout;
         const IOReturn acquired=maintainImports(true,uint32_t(s.wait_fence));
         if(acquired)return acquired;
         if(gRetireLock){
@@ -1157,12 +1161,9 @@ IOReturn AGXDeviceUserClient::waitFence(const NativeAdrenoAbiWaitFence &w) {
     native_adreno_service_stats[7]=native_adreno_service_stats[7]+1;
     if(!w.fence)return kIOReturnBadArgument;
     uint64_t timeout=w.timeout_ns?w.timeout_ns:1000000ull;
-    // Release lock_ while polling CPU-owned fence memory (aligned with sheng's
-    // lock-outside WaitFence loop) so submits/maps/metadata do not stall.
-    IOLockUnlock(lock_);
+    // Hold lock_ during waitFence (matches R39, 85+ submits freeze-free);
+    // R42 unlocked lock_ here and froze at sec=90.
     int rc=cheeseburger_gpu_engine_wait(uint32_t(w.fence),timeout);
-    IOLockLock(lock_);
-    if(!live_||!bos_)return kIOReturnNotReady;
     if(rc)return kIOReturnTimeout;
     const IOReturn acquired=maintainImports(true,uint32_t(w.fence));
     if(acquired)return acquired;
