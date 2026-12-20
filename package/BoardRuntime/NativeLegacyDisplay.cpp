@@ -582,14 +582,19 @@ public:
                           flippath::pipeOff,flippath::ctl,flippath::gopAddr,flippath::lastAddr,(unsigned long long)sourceStride);
                     if(cheeseburger_dpu_smmu_is_persistent()){
                         IOSleep(100);
-                        uint32_t dg[14]={};
+                        uint32_t dg[20]={};
                         cheeseburger_dpu_smmu_diag(dg);
                         const uint32_t cur=flippath::rd(flippath::pipeOff+0xa4);
                         const uint32_t sz=flippath::rd(flippath::pipeOff+0x0);
                         const uint32_t fmt=flippath::rd(flippath::pipeOff+0x30);
                         const uint32_t st=flippath::rd(flippath::pipeOff+0x24);
+                        const uint32_t ctlTop=flippath::rd(0x2014);
+                        const uint32_t ctlFl=flippath::rd(0x2018);
+                        const uint32_t ctlSt=flippath::rd(0x201c);
                         IOLog("CB DISP smmu2 diag fsr=%x far=%x/%x fsynr=%x gfsr=%x gfar=%x/%x gsyn=%x cb=%x ttbr=%x l1=%x l2=%x l3=%x/%x cur=%x sz=%x fmt=%x st=%x\n",
                               dg[0],dg[1],dg[2],dg[3],dg[10],dg[11],dg[12],dg[13],dg[4],dg[5],dg[6],dg[7],dg[8],dg[9],cur,sz,fmt,st);
+                        IOLog("CB DISP smmu2 mode bank=%u cbar=%x cba2r=%x tcr2=%x tcr=%x mair=%x top=%x fl=%x ctl_st=%x\n",
+                              dg[19],dg[14],dg[15],dg[16],dg[17],dg[18],ctlTop,ctlFl,ctlSt);
                         if((dg[0]&0xc00001feu)||dg[10]){
                             IOLog("CB DISP smmu2 FAULT -> disable & restore GOP\n");
                             cheeseburger_dpu_smmu_disable_persistent();

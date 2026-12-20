@@ -176,6 +176,7 @@ constexpr uint32_t kPersFaultMask = 0xc00001feu;
 IOBufferMemoryDescriptor *gPersDesc = nullptr;
 uint64_t *gPersTables = nullptr;
 uint32_t gPersCb = 0;
+unsigned gPersBank = 0;
 unsigned gPersOas = 36;
 unsigned gPersNextSlot = 0;
 unsigned gPersLastSlot = 0;
@@ -211,7 +212,7 @@ extern "C" void cheeseburger_dpu_smmu_disable_persistent(void) {
 
 extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
  if (!out) return;
- for (unsigned i = 0; i < 14; ++i) out[i] = 0;
+ for (unsigned i = 0; i < 20; ++i) out[i] = 0;
  if (!gV || !gPersCb) return;
  out[0] = rd(gPersCb + 0x58); // FSR
  out[1] = rd(gPersCb + 0x60); // FAR lo
@@ -231,6 +232,12 @@ extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
  out[11] = rd(0x40); // sGFAR lo
  out[12] = rd(0x44); // sGFAR hi
  out[13] = rd(0x50); // sGFSYNR0
+ out[14] = rd(0x1000 + 4 * gPersBank); // CBAR
+ out[15] = rd(0x1800 + 4 * gPersBank); // CBA2R
+ out[16] = rd(gPersCb + 0x10); // CB TCR2
+ out[17] = rd(gPersCb + 0x30); // CB TCR
+ out[18] = rd(gPersCb + 0x38); // CB MAIR0
+ out[19] = gPersBank;
 }
 
 extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t gopBytes) {
@@ -383,8 +390,15 @@ extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t 
 
  gPersTables = l1;
  gPersCb = cb;
+ gPersBank = bank;
  gPersNextSlot = 0;
  gPersActive = true;
+ IOLog("CB DISP dpu smmu2 mode bank=%u adopt=%u cbar=%x/%x cba2r=%x/%x oldcb=%x/%x/%x/%x tcr2=%x tcr=%x mair=%x oas=%u\n",
+       bank, adoptSid0 ? 1u : 0u,
+       oldCbar, rd(0x1000 + 4 * bank),
+       oldCba2r, rd(0x1800 + 4 * bank),
+       oldCb[0], oldCb[3], oldCb[4], oldCb[5],
+       rd(cb + 0x10), rd(cb + 0x30), rd(cb + 0x38), gPersOas);
  d[0] = 0; d[1] = 0x80u | bank;
  d[12] = 0; // persistent: intentionally NOT restored
  d[13] = rd(0x0); d[14] = rd(0x800); d[15] = rd(0xc00);
