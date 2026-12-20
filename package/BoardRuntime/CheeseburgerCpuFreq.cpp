@@ -261,10 +261,73 @@ extern "C" void cheeseburger_cpufreq_probe(void) {
         readApcsDiag(c);
     }
 
-    // Safe Gold RCGR switch: if XBL left Gold (c1=0x17810000) parked on GPLL0 300 MHz (cfg=0x403)
-    // while its own PLL is already enabled (mode=7) & locked (st&0x10000) at safe boot L (0x10..0x40),
-    // switch mux to PLL_MAIN_SEL (cfg=0x301) via RCG_UPDATE (cmd=0x3 -> 0x2) per clock-osm.c.
+    // Read-only SPMI PMIC Arbiter v3 buck/FTSMPS rail scan for live CPU/GPU rail telemetry.
+    if (gMode >= 1) {
+        IODeviceMemory *cm = IODeviceMemory::withRange(0x800f000ULL, 0x1000);
+        IOMemoryMap *coreMap = cm ? cm->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+        OSSafeReleaseNULL(cm);
+        volatile uint32_t *core = coreMap ? reinterpret_cast<volatile uint32_t *>(coreMap->getVirtualAddress()) : nullptr;
+        if (core) {
+            const uint32_t ver = core[0];
+            __asm__ volatile("dmb sy" ::: "memory");
+            if (ver == 0x30000000U) {
+                for (unsigned apid = 0; apid < 256; ++apid) {
+                    const uint32_t rv = core[(0x800U + 4U * apid) / 4];
+                    __asm__ volatile("dmb sy" ::: "memory");
+                    if (!rv) continue;
+                    const uint32_t ppid = (rv >> 8) & 0xfffU;
+                    // Only inspect FTSMPS/SMPS/LDO buck-range APIDs on SID 0..5.
+                    if ((ppid >> 8) > 5U) continue;
+                    const unsigned obsOff = 0x8000U * apid;
+                    if (obsOff >= 0x400000U) continue;
+                    IODeviceMemory *om = IODeviceMemory::withRange(0x9400000ULL + (obsOff & ~0xfffULL), 0x1000);
+                    IOMemoryMap *obsMap = om ? om->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+                    OSSafeReleaseNULL(om);
+                    volatile uint32_t *obs = obsMap ? reinterpret_cast<volatile uint32_t *>(obsMap->getVirtualAddress()) : nullptr;
+                    if (obs) {
+                        const unsigned rel = obsOff & 0xfffU;
+                        auto sRd = [&](uint8_t reg, uint32_t &out) -> int {
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            obs[rel / 4] = (1U << 27) | ((uint32_t)reg << 4);
+                            __asm__ volatile("dsb sy" ::: "memory");
+                            for (unsigned t = 0; t < 150; ++t) {
+                                const uint32_t st = obs[(rel + 0x8U) / 4];
+                                __asm__ volatile("dmb sy" ::: "memory");
+                                if (st & 1U) {
+                                    if (st & 0xeU) return (int)st;
+                                    out = obs[(rel + 0x18U) / 4] & 0xffU;
+                                    return 0;
+                                }
+                                IODelay(1);
+                            }
+                            return -1;
+                        };
+                        uint32_t ty = 0, sub = 0, en = 0, vl = 0, vh = 0, ul = 0, uh = 0;
+                        if (sRd(0x04, ty) == 0 && (ty == 0x1cU || ty == 0x03U || ty == 0x04U)) {
+                            (void)sRd(0x05, sub);
+                            (void)sRd(0x46, en);
+                            (void)sRd(0x40, vl);
+                            (void)sRd(0x41, vh);
+                            int r6 = sRd(0x68, ul), r7 = sRd(0x69, uh);
+                            const unsigned curMv = (vh << 8) | vl;
+                            const unsigned ulsMv = (r6 == 0 && r7 == 0) ? ((uh << 8) | ul) : 0U;
+                            IOLog("CB CPUFREQ spmi apid=%u ppid=%x type=%x/%x v=%umV uls=%umV en=%x\n",
+                                  apid, ppid, ty, sub, curMv, ulsMv, en);
+                        }
+                    }
+                    OSSafeReleaseNULL(obsMap);
+                }
+            }
+        }
+        OSSafeReleaseNULL(coreMap);
+    }
+
+    // Safe Gold RCGR switch + optional PLL L boost (boot-arg cheeseburger-cpufreq-gold=<MHz>).
+    // Only executes from Silver (Aff1==0) so we never stall the calling core while reprogramming c1.
     if (gMode >= 3 && gApcs[1]) {
+        uint64_t mpidr = 0;
+        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+        const bool onSilver = ((mpidr >> 8) & 0xffU) == 0U;
         const ClusterState &g = gCluster[1];
         if (g.apcsRcgrCfg == 0x403U && g.apcsPllMode == 7U &&
             (g.apcsPllStatus & 0x10000U) != 0U && g.apcsPllL >= 0x10U && g.apcsPllL <= 0x40U) {
@@ -281,6 +344,66 @@ extern "C" void cheeseburger_cpufreq_probe(void) {
             IOLog("CB CPUFREQ c1 rcgr switch: %x/%x->%x/%x ok=%u L=%x pll=%uMHz\n",
                   preCfg, preCmd, gCluster[1].apcsRcgrCfg, gCluster[1].apcsRcgrCmd,
                   ok ? 1U : 0U, gCluster[1].apcsPllL, (gCluster[1].apcsPllL * 192U) / 10U);
+        }
+        unsigned goldReqMhz = 0;
+        PE_parse_boot_argn("cheeseburger-cpufreq-gold", &goldReqMhz, sizeof(goldReqMhz));
+        if (onSilver && goldReqMhz > 614U &&
+            (gCluster[1].apcsRcgrCfg == 0x301U || gCluster[1].apcsRcgrCfg == 0x403U) &&
+            gCluster[1].apcsPllMode == 7U && (gCluster[1].apcsPllStatus & 0x10000U) != 0U) {
+            const uint32_t oldL = gCluster[1].apcsPllL;
+            uint32_t targetL = (goldReqMhz * 10U + 96U) / 192U;
+            // Cap at MSM8998V2_PERFCL_BOOT_RATE (1728 MHz, L=0x5a) until vdd_perfcl is raised.
+            if (targetL > 0x5aU) targetL = 0x5aU;
+            if (targetL > oldL && oldL >= 0x18U) {
+                // Step 1: park Gold RCGR on GPLL0 (cfg=0x403, cmd=0x3).
+                apcsWr(1, 0x1054U, 0x403U);
+                apcsWr(1, 0x1050U, 0x3U);
+                bool parked = false;
+                for (unsigned i = 0; i < 1000; ++i) {
+                    if ((apcsRd(1, 0x1050U) & 1U) == 0U) { parked = true; break; }
+                    IODelay(1);
+                }
+                if (parked) {
+                    // Step 2: reprogram PLL_L_VAL per clock-osm.c clk_osm_setup_cluster_pll().
+                    auto programL = [&](uint32_t lVal) -> bool {
+                        apcsWr(1, 0x6000U, 0x0U);
+                        apcsWr(1, 0x6004U, lVal);
+                        apcsWr(1, 0x6000U, 0x2U);
+                        (void)apcsRd(1, 0x6000U);
+                        IODelay(15);
+                        apcsWr(1, 0x6000U, 0x6U);
+                        (void)apcsRd(1, 0x6000U);
+                        IODelay(75);
+                        apcsWr(1, 0x6000U, 0x7U);
+                        for (unsigned t = 0; t < 500; ++t) {
+                            if (apcsRd(1, 0x602cU) & 0x10000U) return true;
+                            IODelay(1);
+                        }
+                        return false;
+                    };
+                    const bool locked = programL(targetL);
+                    if (!locked) {
+                        (void)programL(oldL);
+                    }
+                    // Step 3: switch Gold RCGR back to PLL_MAIN_SEL (cfg=0x301, cmd=0x3).
+                    apcsWr(1, 0x1054U, 0x301U);
+                    apcsWr(1, 0x1050U, 0x3U);
+                    bool back = false;
+                    for (unsigned i = 0; i < 1000; ++i) {
+                        if ((apcsRd(1, 0x1050U) & 1U) == 0U) { back = true; break; }
+                        IODelay(1);
+                    }
+                    readApcsDiag(1);
+                    IOLog("CB CPUFREQ c1 pll boost: req=%u L=%x->%x(%uMHz) lock=%u cfg=%x back=%u st=%x\n",
+                          goldReqMhz, oldL, gCluster[1].apcsPllL,
+                          (gCluster[1].apcsPllL * 192U) / 10U,
+                          locked ? 1U : 0U, gCluster[1].apcsRcgrCfg,
+                          back ? 1U : 0U, gCluster[1].apcsPllStatus);
+                } else {
+                    IOLog("CB CPUFREQ c1 pll boost skipped: park timeout cfg=%x cmd=%x\n",
+                          apcsRd(1, 0x1054U), apcsRd(1, 0x1050U));
+                }
+            }
         }
     }
 
