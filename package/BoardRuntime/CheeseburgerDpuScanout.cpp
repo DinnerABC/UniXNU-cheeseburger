@@ -339,8 +339,10 @@ extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t 
  };
 
  wr(cb + 0x0, 0u);
- wr(0x1800 + 4 * bank, 1u);                    // CBA2R: VA64
- wr(0x1000 + 4 * bank, 0x1f300u);              // CBAR: S1_TRANS_S2_BYPASS (matches kgsl)
+ if (!adoptSid0) {
+  wr(0x1800 + 4 * bank, 1u);                    // CBA2R: VA64
+  wr(0x1000 + 4 * bank, 0x1f300u);              // CBAR: S1_TRANS_S2_BYPASS (matches kgsl)
+ }
  wr(cb + 0x20, uint32_t(l1Pa));
  wr(cb + 0x24, uint32_t(l1Pa >> 32));
  wr(cb + 0x10, pasize | (7u << 15));           // TCR2: PASIZE + SEP=7
@@ -352,11 +354,13 @@ extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t 
  }
  if (!persTlbFlush(cb)) { restoreAll(0xfffffff5u, 7); return -10; }
 
- wr(0xc00, bank);
- if (rd(0xc00) != bank) { restoreAll(0xfffffff4u, 8); return -11; }
- wr(0x800, 0x80000000u);
- if (rd(0x800) != 0x80000000u) { restoreAll(0xfffffff3u, 9); return -12; }
- wr(0x0, (sctlr0 & ~(1u | (3u << 14) | (1u << 13))) | 0x1c36u);
+ if (!adoptSid0) {
+  wr(0xc00, bank);
+  if (rd(0xc00) != bank) { restoreAll(0xfffffff4u, 8); return -11; }
+  wr(0x800, 0x80000000u);
+  if (rd(0x800) != 0x80000000u) { restoreAll(0xfffffff3u, 9); return -12; }
+  wr(0x0, (sctlr0 & ~(1u | (3u << 14) | (1u << 13))) | 0x1c36u);
+ }
  wr(cb + 0x0, 1u | (1u << 5) | (1u << 6));     // M | CFRE | CFIE
 
  uint32_t latched = 0, latchUs = 0;
