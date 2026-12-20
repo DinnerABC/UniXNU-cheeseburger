@@ -314,7 +314,7 @@ static void *cb_scanout_thread(void *raw) {
                 if (r == kOk) ++frames;
                 else ++failures;
 
-                if ((frames == 1) || (frames > 0 && (frames % 120) == 0) || (r != kOk && failures <= 4)) {
+                if ((frames >= 1 && frames <= 4) || (frames > 0 && (frames % 10) == 0) || (r != kOk && failures <= 4)) {
                     char msg[64];
                     snprintf(msg, sizeof(msg), "SF_GO PF f=%llu fail=%llu r=%d avg=%llums",
                              (unsigned long long)frames, (unsigned long long)failures,

@@ -1040,19 +1040,21 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
     // copy is a diagnostic, but it dereferences the same pointer as the kick.
     // sheng also maintains every mapped object's cache lines before the
     // doorbell so the CP cannot read stale or zero commands.
-    for(unsigned i=0;i<8;++i)native_adreno_ib_head[i]=0;
-    native_adreno_submit_staged=0;
-    { Bo *ib=find(s.buffers[0].handle);
-      const uint32_t *src=ib&&ib->cpu?(const uint32_t*)ib->cpu:nullptr;
-      __asm__ volatile("dsb sy":::"memory");
-      if(src)for(unsigned i=0;i<8;++i)native_adreno_ib_head[i]=src[i];
+    static unsigned submitDiagCount=0;
+    const bool diagSubmit=submitDiagCount<8;
+    if(diagSubmit){
+        ++submitDiagCount;
+        for(unsigned i=0;i<8;++i)native_adreno_ib_head[i]=0;
+        native_adreno_submit_staged=0;
+        Bo *ib=find(s.buffers[0].handle);
+        const uint32_t *src=ib&&ib->cpu?(const uint32_t*)ib->cpu:nullptr;
+        __asm__ volatile("dsb sy":::"memory");
+        if(src)for(unsigned i=0;i<8;++i)native_adreno_ib_head[i]=src[i];
     }
-    for(unsigned i=0;i<MaxBo;++i){
-        Bo &b=bos_[i];
-        if(!b.handle||!b.buf||!b.mapped)continue;
-        void *p=b.cpu;
-        if(p)flush_dcache((vm_offset_t)p,(unsigned)b.bytes,FALSE);
-    }
+    // Owned BOs are flushed once at boAlloc() and mapped kIOMapInhibitCache
+    // into userspace via clientMemoryForType(), so userspace stores bypass the
+    // CPU D-cache. Flushing every mapped owned BO on every submit wasted
+    // tens of MiB/submit inside lock_.
     __asm__ volatile("dsb sy":::"memory");
     // The first IB's kernel view lives only for this call, and only after the
     // job's holds exist: a boot-global copy outlived the client BO and Xenops
@@ -1066,9 +1068,8 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
         }
     }
     int rc=cheeseburger_gpu_engine_submit(vas,dwords,s.buffer_count,&seq,ibView,ibWords);
-    // Kernel-side readback of every mapped BO: the IB's write target is one of
-    // them, and the values show whether the commands ran even without a fence.
-    { unsigned n=0;
+    // Kernel-side readback of mapped BOs for early bring-up diagnostics only.
+    if(diagSubmit){ unsigned n=0;
       for(unsigned i=0;i<MaxBo&&n<4;++i){ Bo &b=bos_[i];
         if(!b.handle||!b.mapped||!b.buf)continue;
         const uint32_t *p=(const uint32_t*)b.cpu; if(!p)continue;
