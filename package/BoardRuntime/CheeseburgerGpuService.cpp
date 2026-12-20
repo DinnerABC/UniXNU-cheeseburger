@@ -958,11 +958,20 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         if(!bo.desc||bo.completeFailed||bo.cache.failed)return kIOReturnNotReady;
         if(acquire&&(!bo.cache.pending||bo.cache.fence!=fence))continue;
         const bool gpuWritable=(bo.permissions&2u)!=0;
+        static unsigned gicacheMode=1;
         static unsigned skipRoPub=1;
-        static bool skipRoPubRead=false;
-        if(!skipRoPubRead){skipRoPubRead=true;PE_parse_boot_argn("cheeseburger-gicache-skip-ro-pub",&skipRoPub,sizeof skipRoPub);}
-        const bool skipAcquire=acquire&&!gpuWritable;
-        const bool skipPublish=!acquire&&!gpuWritable&&skipRoPub&&bo.publishedOnce;
+        static bool gicacheArgsRead=false;
+        if(!gicacheArgsRead){
+            gicacheArgsRead=true;
+            PE_parse_boot_argn("cheeseburger-gicache-mode",&gicacheMode,sizeof gicacheMode);
+            PE_parse_boot_argn("cheeseburger-gicache-skip-ro-pub",&skipRoPub,sizeof skipRoPub);
+            IOLog("CB GPU gicache: mode=%u skipRoPub=%u\n",gicacheMode,skipRoPub);
+        }
+        // mode=0: full R47 behavior (CleanInvalidate on every pub, Invalidate on every acq for perm=3)
+        // mode=1 (default): skip redundant CleanInvalidate on pub after first publish (keeps acq Invalidate for CPU coherency)
+        // mode=2 (opt-in): skip both pub and acq after first publish
+        const bool skipPublish=!acquire&&bo.publishedOnce&&(gicacheMode>=1||(!gpuWritable&&skipRoPub));
+        const bool skipAcquire=acquire&&(!gpuWritable||(gicacheMode>=2&&bo.publishedOnce));
         const bool skipOp=skipAcquire||skipPublish;
         if(!skipOp){
             static unsigned giLogs=0;
@@ -1025,7 +1034,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         const int rc=acquire?CheeseburgerGpu::acquireImportedBuffer(bo.cache,fence,maintain):
             CheeseburgerGpu::publishImportedBuffer(bo.cache,holds,maintain);
         if(rc){native_adreno_import_cache[3]=native_adreno_import_cache[3]+1;return kIOReturnIOError;}
-        if(!acquire&&!gpuWritable)bo.publishedOnce=true;
+        if(!acquire)bo.publishedOnce=true;
         native_adreno_import_cache[acquire?1:0]=native_adreno_import_cache[acquire?1:0]+1;
         if(!skipOp)native_adreno_import_cache[2]=native_adreno_import_cache[2]+maintainedBytes;
     }
