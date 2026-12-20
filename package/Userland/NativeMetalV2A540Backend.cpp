@@ -684,6 +684,7 @@ struct NmV2Device {
     uint32_t pxSampleCount = 0;
     uint32_t eventFlushSeq = 0;
     uint32_t badVaReportCount = 0;
+    uint32_t chunkReportCount = 0;
 
     NmV2TelemetrySnapshot telemetry{};
     uint64_t retiredCount = 0;
@@ -966,14 +967,8 @@ struct NmV2Device {
         fl.resize(w);
     }
 
-    bool submitIbWordsLocked(uint32_t wordCount, uint64_t &outFence) {
-        outFence = 0;
-        if (hwLost || !conn || !ibBo.handle || !ibBo.cpuPtr || wordCount == 0) {
-            outFence = ++lastSubmittedFence;
-            lastCompletedFence = outFence;
-            return true;
-        }
-        const uint32_t byteCount = wordCount * 4u;
+    bool submitSingleIbChunkLocked(uint32_t chunkWords, uint64_t &outFence) {
+        const uint32_t byteCount = chunkWords * 4u;
         sys_dcache_flush(ibBo.cpuPtr, static_cast<size_t>(alignUp(byteCount, 64ULL)));
 
         NativeAdrenoAbiSubmit req{};
@@ -986,12 +981,78 @@ struct NmV2Device {
         const int rc = callAbiLocked(NativeAdrenoMethodSubmit, &req, sizeof(req), &rep, &repLen);
         if (rc != 0 || repLen != sizeof(rep) || rep.fence == 0) {
             hwLost = true;
-            setErrorLocked("NativeAdrenoMethodSubmit failed rc=%d w=%u", rc, wordCount);
-            sendTelemetry(1, "NMV2 SUBERR rc=%x w=%u", static_cast<unsigned>(rc), wordCount);
+            setErrorLocked("NativeAdrenoMethodSubmit failed rc=%d w=%u", rc, chunkWords);
+            sendTelemetry(1, "NMV2 SUBERR rc=%x w=%u", static_cast<unsigned>(rc), chunkWords);
             return false;
         }
         lastSubmittedFence = rep.fence;
         outFence = rep.fence;
+        return true;
+    }
+
+    bool submitIbWordsLocked(uint32_t wordCount, uint64_t &outFence) {
+        outFence = 0;
+        if (hwLost || !conn || !ibBo.handle || !ibBo.cpuPtr || wordCount == 0) {
+            outFence = ++lastSubmittedFence;
+            lastCompletedFence = outFence;
+            return true;
+        }
+        // CheeseburgerGpuEngine540::submit rejects any single IB > 0x3fff dwords
+        // (stage=1, rc=-1 -> permanent gEngineSubmitFailed). Split larger IBs at
+        // exact PM4 Type-4/Type-7 packet boundaries so every chunk stays <= 0x3c00.
+        static constexpr uint32_t kMaxChunkWords = 0x3c00u;
+        if (wordCount <= kMaxChunkWords) {
+            return submitSingleIbChunkLocked(wordCount, outFence);
+        }
+
+        const auto *src = static_cast<const uint32_t *>(ibBo.cpuPtr);
+        std::vector<uint32_t> full(src, src + wordCount);
+        uint32_t chunkStart = 0;
+        uint32_t pos = 0;
+        uint32_t chunks = 0;
+
+        auto flushChunk = [&](uint32_t endPos, bool isFinal) -> bool {
+            const uint32_t n = endPos - chunkStart;
+            if (n == 0) return true;
+            std::memcpy(ibBo.cpuPtr, full.data() + chunkStart, static_cast<size_t>(n) * 4u);
+            uint64_t f = 0;
+            if (!submitSingleIbChunkLocked(n, f)) return false;
+            chunks++;
+            if (!isFinal) {
+                NativeAdrenoAbiWaitFence wreq{f, 2000000000ULL};
+                callAbiLocked(NativeAdrenoMethodWaitFence, &wreq, sizeof(wreq), nullptr, nullptr);
+                if (f > lastCompletedFence) lastCompletedFence = f;
+            }
+            outFence = f;
+            chunkStart = endPos;
+            return true;
+        };
+
+        while (pos < wordCount) {
+            const uint32_t hdr = full[pos];
+            const uint32_t type = hdr >> 28;
+            uint32_t pktLen = 1u;
+            if (type == 4u) {
+                pktLen = 1u + (hdr & 0x7fu);
+            } else if (type == 7u) {
+                pktLen = 1u + (hdr & 0x7fffu);
+            }
+            if (pktLen == 0 || pos + pktLen > wordCount) {
+                pktLen = wordCount - pos;
+            }
+            if (chunkStart < pos && (pos - chunkStart) + pktLen > kMaxChunkWords) {
+                if (!flushChunk(pos, false)) return false;
+            }
+            pos += pktLen;
+        }
+        if (chunkStart < wordCount) {
+            if (!flushChunk(wordCount, true)) return false;
+        }
+        if (chunkReportCount < 4u) {
+            chunkReportCount++;
+            sendTelemetry(4, "NMV2 CHUNK w=%u c=%u f=%llu",
+                          wordCount, chunks, static_cast<unsigned long long>(outFence));
+        }
         return true;
     }
 
