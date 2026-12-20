@@ -11,6 +11,8 @@
 #include <pexpert/pexpert.h>
 #include "NativeGOPWire.h"
 extern "C" void flush_dcache(vm_offset_t,unsigned,boolean_t);
+extern "C" void p8_fb_checkpoint_square(unsigned int, uint32_t) __attribute__((weak_import));
+extern "C" void p8_fb_ui_takeover(void) __attribute__((weak_import));
 extern "C" IOBufferMemoryDescriptor *cheeseburger_gpu_flip_buf(uint64_t *pa,uint32_t *stride,uint32_t *bytes) __attribute__((weak_import));
 extern "C" int native_legacy_flip_commit(uint64_t pa,uint32_t stride,uint32_t width,uint32_t height) __attribute__((weak_import));
 extern "C" {
@@ -177,7 +179,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
     const uint64_t sequence=swap.sequence,stride=swap.stride;const uint32_t width=swap.width,height=swap.height;
     IOLockUnlock(gate);
     // The frame's pages go into the client's task here, writable like any import (the GPU maps them for reading; the kernel pins and maintains them).
-    IOMemoryMap *map=memory->createMappingInTask(task,0,kIOMapAnywhere);
+    IOMemoryMap *map=memory->createMappingInTask(task,0,kIOMapAnywhere|kIOMapCopybackCache);
     memory->release();
     IOLockLock(gate);
     if(!map || !map->getVirtualAddress() || !swap.offered || swap.sequence!=sequence) {
@@ -191,7 +193,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
 void NativeGOPPresenter::ensureFlipTarget() {
     if(flipChecked)return;
     flipChecked=true;
-    unsigned on=1;PE_parse_boot_argn("cheeseburger-flip-target",&on,sizeof on);
+    unsigned on=0;PE_parse_boot_argn("cheeseburger-flip-target",&on,sizeof on);
     if(!on || !&cheeseburger_gpu_flip_buf || !&native_legacy_flip_commit)return;
     uint64_t pa=0;uint32_t stride=0,bytes=0;
     IOBufferMemoryDescriptor *buf=cheeseburger_gpu_flip_buf(&pa,&stride,&bytes);
@@ -225,6 +227,11 @@ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
             __asm__ volatile("dsb sy" ::: "memory");
         }
         native_gop_gpu_completions=native_gop_gpu_completions+1;
+        static uint32_t stepTakeover=0;
+        if(!__atomic_exchange_n(&stepTakeover,1,__ATOMIC_ACQ_REL)) {
+            if(&p8_fb_checkpoint_square)p8_fb_checkpoint_square(4,0xffffffffU);
+            if(&p8_fb_ui_takeover)p8_fb_ui_takeover();
+        }
     }
     native_legacy_gpu_complete(done.display,status);return kIOReturnSuccess;
 }

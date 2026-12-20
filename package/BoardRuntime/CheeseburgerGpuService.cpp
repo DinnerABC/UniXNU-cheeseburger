@@ -719,10 +719,15 @@ IOReturn AGXDeviceUserClient::deviceInfo(NativeAdrenoAbiDeviceInfo &d) {
     uint64_t start=0,bytes=0;
     if(cheeseburger_gpu_engine_window(&start,&bytes))return kIOReturnNotReady;
     memset(&d,0,sizeof d);
-    // A540. GMEM/UBWC fields stay zero until they are read from the vendor
-    // configuration; the submission test uses only the VA window, and the
-    // Metal step must fill the rest from the pinned A540 catalog.
+    // Adreno 540 (MSM8998): 1 MiB GMEM, UBWC 2.0 (no SM8550 UBWC 4.0 bank swizzle),
+    // highest_bank_bit=14, 4-channel macrotile. Userland keeps linear fallback
+    // until A540 UBWC 2.0 tile/meta encoding is verified on hardware.
     d.chip_id=0x05040001u;
+    d.gmem_bytes=1024u*1024u;
+    d.highest_bank_bit=14u;
+    d.ubwc_swizzle=0u;
+    d.macrotile_mode=0u;
+    d.ubwc_version=2u;
     d.va_start=start;
     d.va_size=bytes;
     d.flags=NativeAdrenoDeviceClientIova;
@@ -959,6 +964,10 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         const bool skipAcquire=acquire&&!gpuWritable;
         const bool skipPublish=!acquire&&!gpuWritable&&skipRoPub&&bo.publishedOnce;
         const bool skipOp=skipAcquire||skipPublish;
+        if(!skipOp){
+            static unsigned giLogs=0;
+            if(giLogs<8){++giLogs;IOLog("CB GPU gicache: %s iova=%llx bytes=%llu perm=%x\n",acquire?"acq":"pub",(unsigned long long)bo.iova,(unsigned long long)bo.bytes,bo.permissions);}
+        }
         uint64_t maintainedBytes=0;
         auto maintain=[&](){
             if(skipOp)return 0;
