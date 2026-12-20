@@ -845,8 +845,10 @@ extern "C" int cheeseburger_gpu_pre_kick(void){
  native_adreno_pwr[4]=uint32_t(out[4]);native_adreno_pwr[5]=uint32_t(out[5]);
  native_adreno_pwr[6]=gMmio->read(CheeseburgerGpu::MEControl)|(gMmio->read(CheeseburgerGpu::VBIFHalted)<<16);
  native_adreno_pwr[7]=gMmio->read(CheeseburgerGpu::Status);
- native_adreno_pwr[8]=uint32_t(cheeseburger_gpu_smmu_micro());
- native_adreno_pwr[9]=uint32_t(cheeseburger_gpu_smmu_resume_micro());
+ const int microCtl=cheeseburger_gpu_smmu_micro();
+ native_adreno_pwr[8]=uint32_t(microCtl);
+ // Only invoke micro-MMU resume when LOCAL_HALT_REQ (bit 2) is actually asserted.
+ native_adreno_pwr[9]=(microCtl>=0&&!(microCtl&0x4))?0u:uint32_t(cheeseburger_gpu_smmu_resume_micro());
  native_adreno_pwr[10]=gMmio->read(CheeseburgerGpu::GPMUReady);
  native_adreno_pwr[11]=gMmio->read(CheeseburgerGpu::GPMUError);
  native_adreno_pwr[12]=gMmio->read(CheeseburgerGpu::CPInterruptStatus);
@@ -1961,9 +1963,12 @@ extern "C" int cheeseburger_gpu_engine_submit(const uint64_t *vas,const uint32_t
   IOLockUnlock(gSubmitLock);return pwr;
  }
  uint32_t s=gFenceSeq+1;if(!s)s=1;
- // sheng NativeAdrenoVm::invalidateTlb: a bank TLBIALL before every submission,
- // so a leaf written since the last kick cannot be served from a stale entry.
- if(cheeseburger_gpu_smmu_invalidate()){
+ // When SMMU4K is active, map/unmap already sync TLBs; skip redundant full
+ // TLBIALL+TLBSYNC on every submit unless cheeseburger-submit-tlbi=1 is set.
+ static unsigned submitTlbi=0;
+ static bool submitTlbiRead=false;
+ if(!submitTlbiRead){submitTlbiRead=true;PE_parse_boot_argn("cheeseburger-submit-tlbi",&submitTlbi,sizeof submitTlbi);}
+ if((submitTlbi||!cheeseburger_gpu_smmu4k_active())&&cheeseburger_gpu_smmu_invalidate()){
   gEngineSubmitFailed=true;gEngine540->quarantine();
   native_adreno_submit_rc=-8;native_adreno_submit_stage=0x83;native_adreno_submit_seq=s;
   IOLockUnlock(gSubmitLock);return -8;

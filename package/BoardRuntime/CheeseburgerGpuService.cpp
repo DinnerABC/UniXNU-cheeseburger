@@ -958,7 +958,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         if(!bo.desc||bo.completeFailed||bo.cache.failed)return kIOReturnNotReady;
         if(acquire&&(!bo.cache.pending||bo.cache.fence!=fence))continue;
         const bool gpuWritable=(bo.permissions&2u)!=0;
-        static unsigned gicacheMode=1;
+        static unsigned gicacheMode=2;
         static unsigned skipRoPub=1;
         static bool gicacheArgsRead=false;
         if(!gicacheArgsRead){
@@ -968,8 +968,8 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
             IOLog("CB GPU gicache: mode=%u skipRoPub=%u\n",gicacheMode,skipRoPub);
         }
         // mode=0: full R47 behavior (CleanInvalidate on every pub, Invalidate on every acq for perm=3)
-        // mode=1 (default): skip redundant CleanInvalidate on pub after first publish (keeps acq Invalidate for CPU coherency)
-        // mode=2 (opt-in): skip both pub and acq after first publish
+        // mode=1: skip redundant CleanInvalidate on pub after first publish (keeps acq Invalidate for CPU coherency)
+        // mode=2 (default): skip both pub and acq after first publish (NativeLegacyDisplay already flushes source dcache before CPU copy)
         const bool skipPublish=!acquire&&bo.publishedOnce&&(gicacheMode>=1||(!gpuWritable&&skipRoPub));
         const bool skipAcquire=acquire&&(!gpuWritable||(gicacheMode>=2&&bo.publishedOnce));
         const bool skipOp=skipAcquire||skipPublish;
