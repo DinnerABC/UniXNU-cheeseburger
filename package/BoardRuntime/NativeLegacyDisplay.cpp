@@ -68,7 +68,7 @@ static Win mdp;
 static bool ready,found;
 static int ctl=-1;
 static uint32_t pipeOff,pipeBit,gopStride;
-static uint32_t gopAddr,lastAddr;
+static uint32_t gopAddr,lastAddr,pinnedAddr;
 static bool attach(){
  IODeviceMemory *m=IODeviceMemory::withRange(0xc900000,0x100000);
  mdp.map=m?m->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;OSSafeReleaseNULL(m);
@@ -95,7 +95,7 @@ static void restore(uint32_t addr,uint32_t stride){
  if(addr==gopAddr)lastAddr=gopAddr;
 }
 static void ensureGop(){
- if(found && lastAddr && lastAddr!=gopAddr){restore(gopAddr,gopStride);}
+ if(found && lastAddr && lastAddr!=gopAddr && lastAddr!=pinnedAddr){restore(gopAddr,gopStride);}
 }
 static bool commit(uint32_t addr,uint32_t stride){
  uint32_t mask=pipeBit|0x40u;           // pipe + LM0
@@ -191,9 +191,10 @@ extern "C" int native_legacy_flip_commit(uint64_t pa,uint32_t stride,uint32_t wi
  if(PE_current_console(&v)||!v.v_baseAddr||(v.v_baseAddr>>32))return -1;
  if(!pa||(pa>>32)||!stride||!width||!height||stride<uint64_t(width)*4)return -2;
  if(!flippath::prepare(uint32_t(v.v_baseAddr)))return -3;
- if((uint32_t)pa==flippath::lastAddr)return 0;
+ if((uint32_t)pa==flippath::lastAddr){flippath::pinnedAddr=(uint32_t)pa;return 0;}
  if(!flippath::commit(uint32_t(pa),stride))return -4;
  flippath::lastAddr=(uint32_t)pa;
+ flippath::pinnedAddr=(uint32_t)pa;
  return 0;
 }
 // Swaps retired when the GPU client took the frame (before its copy finished), and copies that then failed after such a retirement.
@@ -546,7 +547,7 @@ public:
         {
             static int flipOn=-1;
             if(flipOn<0){unsigned v=0;PE_parse_boot_argn("cheeseburger-fb-flip",&v,sizeof v);flipOn=(v==1);}
-            if(flipOn && !gpuBypass && flippath::present(memory,sourceStride,width,height,(uint32_t)video.v_baseAddr)) {
+            if(!flippath::pinnedAddr && flipOn && !gpuBypass && flippath::present(memory,sourceStride,width,height,(uint32_t)video.v_baseAddr)) {
                 static unsigned flipHitLogs=0;
                 if(flipHitLogs<4){++flipHitLogs;
                     IOLog("CB DISP flip HIT pipe=%x ctl=%d gop=%x last=%x stride=%llu\n",
@@ -555,16 +556,18 @@ public:
                 if(&cb_disp[0])++cb_disp[126];
                 shadowValid=false;transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,length);finishTransfer(request);return;
             }
-            flippath::ensureGop();
-            if(flipOn){
-                static unsigned flipMissLogs=0;
-                if(flipMissLogs<4){++flipMissLogs;
-                    IOByteCount segLen=0;IOPhysicalAddress segPa=memory->getPhysicalSegment(0,&segLen,kIOMemoryMapperNone);
-                    IOLog("CB DISP flip MISS found=%u pipe=%x ctl=%d pa=%llx segLen=%llu need=%llu stride=%llu\n",
-                          flippath::found?1u:0u,flippath::pipeOff,flippath::ctl,(unsigned long long)segPa,
-                          (unsigned long long)segLen,(unsigned long long)(sourceStride*(uint64_t)height),(unsigned long long)sourceStride);
+            if(!flippath::pinnedAddr) {
+                flippath::ensureGop();
+                if(flipOn){
+                    static unsigned flipMissLogs=0;
+                    if(flipMissLogs<4){++flipMissLogs;
+                        IOByteCount segLen=0;IOPhysicalAddress segPa=memory->getPhysicalSegment(0,&segLen,kIOMemoryMapperNone);
+                        IOLog("CB DISP flip MISS found=%u pipe=%x ctl=%d pa=%llx segLen=%llu need=%llu stride=%llu\n",
+                              flippath::found?1u:0u,flippath::pipeOff,flippath::ctl,(unsigned long long)segPa,
+                              (unsigned long long)segLen,(unsigned long long)(sourceStride*(uint64_t)height),(unsigned long long)sourceStride);
+                    }
+                    if(&cb_disp[0])++cb_disp[127];
                 }
-                if(&cb_disp[0])++cb_disp[127];
             }
         }
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
