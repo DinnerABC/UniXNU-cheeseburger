@@ -223,7 +223,7 @@ extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
   const unsigned slotEntries = kPersSlotTables * 512;
   const uint64_t l3e = gPersTables[1024 + size_t(gPersLastSlot) * slotEntries];
   out[6] = uint32_t(gPersTables[0]);
-  out[7] = uint32_t(gPersTables[(kPersWindow >> 21) + size_t(gPersLastSlot) * kPersSlotTables]);
+  out[7] = uint32_t(gPersTables[512 + (kPersWindow >> 21) + size_t(gPersLastSlot) * kPersSlotTables]);
   out[8] = uint32_t(l3e);
   out[9] = uint32_t(l3e >> 32);
  }
@@ -305,12 +305,13 @@ extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t 
  bzero(l1, tableBytes);
  // Normal non-cacheable (MAIR attr 0 = 0x44), AF=1, AP[2:1]=RW (EL0/EL1).
  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
- l1[0] = l1Pa | 3ULL;                          // self-ref for L0->L1 and L1->L2
+ uint64_t *l2 = l1 + 512;
+ l1[0] = (l1Pa + 4096ULL) | 3ULL;              // dedicated L2 table for [0, 1 GiB)
  l1[1] = 0x40000000ULL | attrs | 1ULL;         // 1 GiB identity block [1 GiB, 2 GiB)
  l1[2] = 0x80000000ULL | attrs | 1ULL;         // 1 GiB identity block [2 GiB, 3 GiB)
  l1[3] = 0xc0000000ULL | attrs | 1ULL;         // 1 GiB identity block [3 GiB, 4 GiB)
  for (uint32_t t = 0; t < kPersSlots * kPersSlotTables; ++t) {
-  l1[(kPersWindow >> 21) + t] = (l1Pa + (2 + t) * 4096ULL) | 3ULL;
+  l2[(kPersWindow >> 21) + t] = (l1Pa + (2 + t) * 4096ULL) | 3ULL;
  }
  persClean(l1, tableBytes);
 
