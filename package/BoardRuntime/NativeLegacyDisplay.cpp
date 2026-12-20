@@ -536,11 +536,25 @@ public:
             static int flipOn=-1;
             if(flipOn<0){unsigned v=0;PE_parse_boot_argn("cheeseburger-fb-flip",&v,sizeof v);flipOn=(v==1);}
             if(flipOn && !gpuBypass && flippath::present(memory,sourceStride,width,height,(uint32_t)video.v_baseAddr)) {
+                static unsigned flipHitLogs=0;
+                if(flipHitLogs<4){++flipHitLogs;
+                    IOLog("CB DISP flip HIT pipe=%x ctl=%d gop=%x last=%x stride=%llu\n",
+                          flippath::pipeOff,flippath::ctl,flippath::gopAddr,flippath::lastAddr,(unsigned long long)sourceStride);
+                }
                 if(&cb_disp[0])++cb_disp[126];
                 shadowValid=false;transferred=true;native_legacy_transfer_observed(kIOReturnSuccess,request,length);finishTransfer(request);return;
             }
             flippath::ensureGop();
-            if(flipOn && &cb_disp[0])++cb_disp[127];
+            if(flipOn){
+                static unsigned flipMissLogs=0;
+                if(flipMissLogs<4){++flipMissLogs;
+                    IOByteCount segLen=0;IOPhysicalAddress segPa=memory->getPhysicalSegment(0,&segLen,kIOMemoryMapperNone);
+                    IOLog("CB DISP flip MISS found=%u pipe=%x ctl=%d pa=%llx segLen=%llu need=%llu stride=%llu\n",
+                          flippath::found?1u:0u,flippath::pipeOff,flippath::ctl,(unsigned long long)segPa,
+                          (unsigned long long)segLen,(unsigned long long)(sourceStride*(uint64_t)height),(unsigned long long)sourceStride);
+                }
+                if(&cb_disp[0])++cb_disp[127];
+            }
         }
         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
