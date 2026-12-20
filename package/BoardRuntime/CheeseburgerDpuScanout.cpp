@@ -211,7 +211,7 @@ extern "C" void cheeseburger_dpu_smmu_disable_persistent(void) {
 
 extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
  if (!out) return;
- for (unsigned i = 0; i < 10; ++i) out[i] = 0;
+ for (unsigned i = 0; i < 14; ++i) out[i] = 0;
  if (!gV || !gPersCb) return;
  out[0] = rd(gPersCb + 0x58); // FSR
  out[1] = rd(gPersCb + 0x60); // FAR lo
@@ -227,6 +227,10 @@ extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
   out[8] = uint32_t(l3e);
   out[9] = uint32_t(l3e >> 32);
  }
+ out[10] = rd(0x48); // sGFSR
+ out[11] = rd(0x40); // sGFAR lo
+ out[12] = rd(0x44); // sGFAR hi
+ out[13] = rd(0x50); // sGFSYNR0
 }
 
 extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t gopBytes) {

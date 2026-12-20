@@ -1,10 +1,10 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2238,6 +2238,42 @@
+@@ -2238,6 +2238,51 @@
  	/* Use excpath, which contains the copyin-ed exec path */
  	DTRACE_PROC1(exec, uintptr_t, excpath);
  
-+	/* Boot-arg controlled block for AegirPoster.appex crash/respawn loop. */
++	/* Boot-arg controlled block for AegirPoster/CollectionsPoster crash/respawn loops. */
 +	{
 +		static int block_aegir = -1;
 +		static int block_aegir_hits = 0;
@@ -13,11 +13,20 @@
 +			block_aegir = (PE_parse_boot_argn("cb-block-aegir", &v, sizeof(v)) && v == 1) ? 1 : 0;
 +		}
 +		if (block_aegir == 1) {
-+			static const char suffix[] = "/AegirPoster.appex/AegirPoster";
++			static const char suffix_aegir[] = "/AegirPoster.appex/AegirPoster";
++			static const char suffix_coll[] = "/CollectionsPoster.appex/CollectionsPoster";
 +			size_t path_len = strlen(excpath);
-+			size_t suffix_len = sizeof(suffix) - 1;
-+			if (path_len >= suffix_len &&
-+			    strcmp(excpath + path_len - suffix_len, suffix) == 0) {
++			size_t len_aegir = sizeof(suffix_aegir) - 1;
++			size_t len_coll = sizeof(suffix_coll) - 1;
++			int match = 0;
++			if (path_len >= len_aegir &&
++			    strcmp(excpath + path_len - len_aegir, suffix_aegir) == 0) {
++				match = 1;
++			} else if (path_len >= len_coll &&
++			    strcmp(excpath + path_len - len_coll, suffix_coll) == 0) {
++				match = 2;
++			}
++			if (match) {
 +				int hits = OSIncrementAtomic(&block_aegir_hits) + 1;
 +				int delay_ticks = hz / 2;
 +				if (hits >= 20) {
@@ -29,9 +38,9 @@
 +				} else if (hits >= 3) {
 +					delay_ticks = hz;
 +				}
-+				if (hits <= 5 || (hits % 20) == 0) {
-+					printf("cb-block-aegir: blocked %s (hit=%d backoff=%dms)\n",
-+					    excpath, hits, (delay_ticks * 1000) / hz);
++				if (hits <= 6 || (hits % 20) == 0) {
++					printf("cb-block-aegir: blocked %s (kind=%d hit=%d backoff=%dms)\n",
++					    excpath, match, hits, (delay_ticks * 1000) / hz);
 +				}
 +				(void)tsleep(&block_aegir, PUSER | PCATCH, "cb_aegir", delay_ticks);
 +				error = ENOENT;
