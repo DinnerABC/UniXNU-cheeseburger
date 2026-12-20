@@ -108,15 +108,12 @@ enum PresentResult { kOk = 0, kBadFrame, kBadScanout, kNoResource, kGpuFailed };
 class ScanoutPresenter {
 public:
     ScanoutPresenter(id<MTLDevice> device, const ScanoutBuf &scanout) : device_(device), scanout_(scanout) {
-        queue_ = [device newCommandQueue];
-        if (!validScanout() || !queue_) return;
-        target_ = [device newBufferWithBytesNoCopy:scanout.base
-                                            length:scanout.bytes
-                                           options:MTLResourceStorageModeShared
-                                       deallocator:nil];
+        (void)device_;
+        (void)queue_;
+        ready_ = validScanout();
     }
 
-    bool ready() const { return target_ != nil; }
+    bool ready() const { return ready_; }
 
     PresentResult present(const FrameDesc &frame) {
         if (!ready()) return kBadScanout;
@@ -131,54 +128,27 @@ public:
             frame.stride * (frame.height - 1) + row > frame.bytes) {
             return kBadFrame;
         }
-        id<MTLBuffer> source = sourceFor(frame);
-        if (!source) return kNoResource;
-        id<MTLCommandBuffer> commands = [queue_ commandBuffer];
-        id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
-        if (!blit) return kNoResource;
+        // cheeseburger A540 backend currently executes CopyBuffer /
+        // CopyTextureToBuffer synchronously on CPU under dev->lock and calls
+        // sys_dcache_flush() on the destination. Importing the uncached 0x5343
+        // firmware scanout as a GPU BO caused 1.7s/frame contention and 66 MiB/
+        // submit GICACHE overhead in R37 (stuck on Apple logo). Keep sheng's
+        // exact 0x4148 / 'NTNL' / 0x7000..0x7003 / 0x5343 hand-off loop, and
+        // copy directly into the uncached scanout mapping outside dev->lock
+        // until A540 hardware GPU blit/compute scanout is implemented.
+        uint8_t *dst = static_cast<uint8_t *>(scanout_.base);
+        const uint8_t *src = static_cast<const uint8_t *>(frame.base);
         if (frame.stride == scanout_.stride) {
-            [blit copyFromBuffer:source
-                    sourceOffset:0
-                        toBuffer:target_
-               destinationOffset:0
-                            size:frame.stride * (frame.height - 1) + row];
+            memcpy(dst, src, frame.stride * (frame.height - 1) + row);
         } else {
-            const NSUInteger align = [device_ minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
-            if (align && (frame.stride % align)) {
-                for (uint32_t y = 0; y < frame.height; ++y) {
-                    [blit copyFromBuffer:source
-                            sourceOffset:y * frame.stride
-                                toBuffer:target_
-                       destinationOffset:y * scanout_.stride
-                                    size:row];
-                }
-            } else {
-                MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                             width:frame.width
-                                                                                            height:frame.height
-                                                                                         mipmapped:NO];
-                d.storageMode = MTLStorageModeShared;
-                d.usage = MTLTextureUsageShaderRead;
-                id<MTLTexture> texture = [source newTextureWithDescriptor:d offset:0 bytesPerRow:frame.stride];
-                if (!texture) {
-                    [blit endEncoding];
-                    return kNoResource;
-                }
-                [blit copyFromTexture:texture
-                          sourceSlice:0
-                          sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(frame.width, frame.height, 1)
-                             toBuffer:target_
-                    destinationOffset:0
-               destinationBytesPerRow:scanout_.stride
-             destinationBytesPerImage:scanout_.stride * frame.height];
+            for (uint32_t y = 0; y < frame.height; ++y) {
+                memcpy(dst + static_cast<size_t>(y) * scanout_.stride,
+                       src + static_cast<size_t>(y) * frame.stride,
+                       row);
             }
         }
-        [blit endEncoding];
-        [commands commit];
-        [commands waitUntilCompleted];
-        return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;
+        __asm__ volatile("dsb sy" ::: "memory");
+        return kOk;
     }
 
 private:
@@ -228,6 +198,7 @@ private:
     ScanoutBuf scanout_;
     id<MTLCommandQueue> queue_ = nil;
     id<MTLBuffer> target_ = nil;
+    bool ready_ = false;
     Source sources_[kSources] = {};
     uint64_t uses_ = 0;
 };

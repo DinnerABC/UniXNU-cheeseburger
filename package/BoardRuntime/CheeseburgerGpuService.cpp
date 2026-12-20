@@ -906,6 +906,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
         if(acquire&&(!bo.cache.pending||bo.cache.fence!=fence))continue;
         const bool gpuWritable=(bo.permissions&2u)!=0;
         const bool skipAcquire=acquire&&!gpuWritable;
+        uint64_t maintainedBytes=0;
         auto maintain=[&](){
             if(skipAcquire)return 0;
             const NativeAdrenoCacheOperation op=acquire?NativeAdrenoInvalidate:
@@ -918,6 +919,14 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
             // phystokv() is never called on them.
             if(!bo.bytes||(bo.bytes&4095))return -1;
             uint64_t pendingStart=0,pendingBytes=0;
+            auto flushPending=[&](uint64_t start,uint64_t bytes){
+                const int status=int(NativeAdrenoMaintainPhysicalPages(start,size_t(bytes),op));
+                if(!status&&start>=gPhysBase&&start-gPhysBase<gPhysSize){
+                    const uint64_t avail=gPhysSize-(start-gPhysBase);
+                    maintainedBytes+=bytes<avail?bytes:avail;
+                }
+                return status;
+            };
             for(uint64_t offset=0;offset<bo.bytes;){
                 IOByteCount n=0;
                 const uint64_t physical=bo.desc->getPhysicalSegment(offset,&n,kIOMemoryMapperNone);
@@ -928,7 +937,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
                     pendingBytes+=run;
                 }else{
                     if(pendingBytes){
-                        const int status=int(NativeAdrenoMaintainPhysicalPages(pendingStart,size_t(pendingBytes),op));
+                        const int status=flushPending(pendingStart,pendingBytes);
                         if(status)return status;
                     }
                     pendingStart=physical;
@@ -937,7 +946,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
                 offset+=run;
             }
             if(pendingBytes){
-                return int(NativeAdrenoMaintainPhysicalPages(pendingStart,size_t(pendingBytes),op));
+                return flushPending(pendingStart,pendingBytes);
             }
             return 0;
         };
@@ -948,7 +957,7 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
             CheeseburgerGpu::publishImportedBuffer(bo.cache,holds,maintain);
         if(rc){native_adreno_import_cache[3]=native_adreno_import_cache[3]+1;return kIOReturnIOError;}
         native_adreno_import_cache[acquire?1:0]=native_adreno_import_cache[acquire?1:0]+1;
-        if(!skipAcquire)native_adreno_import_cache[2]=native_adreno_import_cache[2]+bo.bytes;
+        if(!skipAcquire)native_adreno_import_cache[2]=native_adreno_import_cache[2]+maintainedBytes;
     }
     return kIOReturnSuccess;
 }
