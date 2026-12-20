@@ -33,7 +33,8 @@ static const char cb_lite_jobs[]=
  "com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd,"
  "com.apple.mediaserverd,com.apple.BTServer,com.apple.bluetoothd,com.apple.ReportCrash,"
- "com.apple.osanalyticshelper,com.apple.aggregated";
+ "com.apple.osanalyticshelper,com.apple.aggregated,"
+ "com.apple.NanoUniverse.AegirProxyApp.AegirPoster";
 static char cb_policy_buf[3072];
 
 static int cb_append_job(const char **cursor) {
