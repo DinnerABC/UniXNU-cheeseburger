@@ -659,7 +659,10 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         if(!scanout)return kIOReturnNotReady;
         scanout->retain();
         *memory=scanout;
-        *options=kIOMapAnywhere|kIOMapInhibitCache;
+        // Use write-combine (matches sheng's WC BO model) while cheeseburger
+        // still copies into 0x5343 from CPU; strongly-ordered InhibitCache
+        // capped CPU writes at ~24 MB/s (341 ms/frame in R38).
+        *options=kIOMapAnywhere|kIOMapWriteCombineCache;
         return kIOReturnSuccess;
     }
     if(!abi_)return kIOReturnUnsupported;

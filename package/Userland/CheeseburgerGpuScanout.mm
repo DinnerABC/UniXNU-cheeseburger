@@ -26,7 +26,7 @@ constexpr uint32_t kTunnelMagic = 0x4e544e4cu;
 constexpr uint32_t kTunnelProbe = 0xffffffffu;
 constexpr uint32_t kHandoffBase = 0x7000u;
 constexpr uint32_t kScanoutMemType = 0x5343u;
-constexpr uint32_t kScanoutMapFlags = 0x101u; // kIOMapAnywhere | kIOMapInhibitCache
+constexpr uint32_t kScanoutMapFlags = 0x401u; // kIOMapAnywhere | kIOMapWriteCombineCache
 
 struct ScanoutContext {
     io_connect_t conn = 0;
