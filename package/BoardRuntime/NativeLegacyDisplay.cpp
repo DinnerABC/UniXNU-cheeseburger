@@ -5,6 +5,7 @@
 #include "OriginalLegacyFramebufferABI.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <kern/clock.h>
@@ -512,6 +513,36 @@ public:
                   drc,native_adreno_dpu[1],native_adreno_dpu[2],native_adreno_dpu[13],
                   native_adreno_dpu[3],native_adreno_dpu[14],native_adreno_dpu[4],native_adreno_dpu[15],
                   native_adreno_dpu[7],native_adreno_dpu[8],native_adreno_dpu[9],native_adreno_dpu[12]);
+              if(drc==0 && cheeseburger_dpu_smmu_is_persistent() && flippath::prepare(uint32_t(video.v_baseAddr))){
+                const uint64_t redActive=uint64_t(video.v_rowBytes)*video.v_height;
+                const uint64_t redBytes=(redActive+4095ull)&~4095ull;
+                IOBufferMemoryDescriptor *redDesc=IOBufferMemoryDescriptor::withOptions(kIODirectionInOut,redBytes,4096);
+                uint32_t redSlot=0,redIova=0;
+                bool redOk=false;
+                if(redDesc && redDesc->getBytesNoCopy()){
+                  uint32_t *px=static_cast<uint32_t*>(redDesc->getBytesNoCopy());
+                  const uint64_t n=redBytes/4;
+                  for(uint64_t i=0;i<n;++i) px[i]=0xffff0000U;
+                  flush_dcache((vm_offset_t)px,(unsigned)redBytes,FALSE);
+                  __asm__ volatile("dsb sy" ::: "memory");
+                  redIova=cheeseburger_dpu_smmu_map_surface(redDesc,redActive,&redSlot);
+                  if(redIova){
+                    redOk=flippath::commit(redIova,video.v_rowBytes);
+                    IOSleep(2500);
+                  }
+                }
+                uint32_t dg[20]={};
+                cheeseburger_dpu_smmu_diag(dg);
+                IOLog("CB DISP smmu2 redtest ok=%u iova=%x slot=%u cur=%x fsr=%x far=%x/%x gfsr=%x fl=%x st=%x vb=%x/%x clk=%x pp0=%x i1=%x i2=%x\n",
+                    redOk?1u:0u,redIova,redSlot,flippath::rd(flippath::pipeOff+0xa4),
+                    dg[0],dg[1],dg[2],dg[10],
+                    flippath::rd(0x2018),flippath::rd(0x201c),
+                    flippath::rd(0xb0200),flippath::rd(0xb0204),
+                    flippath::rd(0x12ac),flippath::rd(0x71000),
+                    flippath::rd(0x6c000),flippath::rd(0x6c800));
+                flippath::restore(flippath::gopAddr,flippath::gopStride);
+                if(redDesc) redDesc->release();
+              }
             }
           } }
         // Optional diagnostic GPU->compositor marker hook (opt-in via cheeseburger-gpu-paint=1).
