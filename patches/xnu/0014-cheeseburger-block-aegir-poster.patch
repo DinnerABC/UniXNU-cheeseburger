@@ -1,0 +1,33 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2238,6 +2238,30 @@
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);
+ 
++	/* Boot-arg controlled block for AegirPoster.appex crash/respawn loop. */
++	{
++		static int block_aegir = -1;
++		static int block_aegir_logs = 0;
++		if (block_aegir < 0) {
++			int v = 0;
++			block_aegir = (PE_parse_boot_argn("cb-block-aegir", &v, sizeof(v)) && v == 1) ? 1 : 0;
++		}
++		if (block_aegir == 1) {
++			static const char suffix[] = "/AegirPoster.appex/AegirPoster";
++			size_t path_len = strlen(excpath);
++			size_t suffix_len = sizeof(suffix) - 1;
++			if (path_len >= suffix_len &&
++			    strcmp(excpath + path_len - suffix_len, suffix) == 0) {
++				if (block_aegir_logs < 5) {
++					block_aegir_logs++;
++					printf("cb-block-aegir: blocked %s (%d)\n", excpath, block_aegir_logs);
++				}
++				error = ENOENT;
++				goto bad_notrans;
++			}
++		}
++	}
++
+ 	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 
+ 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
