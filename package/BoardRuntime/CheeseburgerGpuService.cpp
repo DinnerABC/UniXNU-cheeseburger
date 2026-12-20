@@ -910,15 +910,36 @@ IOReturn AGXDeviceUserClient::maintainImports(bool acquire,uint32_t fence) {
             if(skipAcquire)return 0;
             const NativeAdrenoCacheOperation op=acquire?NativeAdrenoInvalidate:
                 (gpuWritable?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
-            return CheeseburgerGpu::maintainImportedPages(bo.bytes,gPhysBase,gPhysSize,
-                [&](uint64_t offset,uint64_t &length){
-                    IOByteCount n=0;const uint64_t pa=bo.desc->getPhysicalSegment(offset,&n,kIOMemoryMapperNone);
-                    length=n;return pa;
-                },[&](uint64_t physical,uint64_t bytes){
-                    // Reuse the pinned physical-cache primitive. Unlike its
-                    // framebuffer caller, imports must all be validated DRAM.
-                    return int(NativeAdrenoMaintainPhysicalPages(physical,size_t(bytes),op));
-                });
+            // Match sheng's NativeAdrenoMemory::maintainImported(): imported
+            // device memory (such as the 0x5343 firmware scanout framebuffer,
+            // mapped uncached via kIOMapInhibitCache) may sit outside the
+            // kernel's gPhysBase..gPhysBase+gPhysSize DRAM range.
+            // NativeAdrenoMaintainPhysicalPages() skips non-DRAM pages so
+            // phystokv() is never called on them.
+            if(!bo.bytes||(bo.bytes&4095))return -1;
+            uint64_t pendingStart=0,pendingBytes=0;
+            for(uint64_t offset=0;offset<bo.bytes;){
+                IOByteCount n=0;
+                const uint64_t physical=bo.desc->getPhysicalSegment(offset,&n,kIOMemoryMapperNone);
+                uint64_t run=uint64_t(n)&~UINT64_C(4095);
+                if(run>bo.bytes-offset)run=bo.bytes-offset;
+                if(!physical||(physical&4095)||run<4096)return -1;
+                if(pendingBytes&&pendingStart+pendingBytes==physical&&pendingBytes<=UINT64_MAX-run){
+                    pendingBytes+=run;
+                }else{
+                    if(pendingBytes){
+                        const int status=int(NativeAdrenoMaintainPhysicalPages(pendingStart,size_t(pendingBytes),op));
+                        if(status)return status;
+                    }
+                    pendingStart=physical;
+                    pendingBytes=run;
+                }
+                offset+=run;
+            }
+            if(pendingBytes){
+                return int(NativeAdrenoMaintainPhysicalPages(pendingStart,size_t(pendingBytes),op));
+            }
+            return 0;
         };
         unsigned holds=0;
         if(!acquire&&gRetireLock){IOLockLock(gRetireLock);holds=holdsCount(bo.serial);IOLockUnlock(gRetireLock);}
