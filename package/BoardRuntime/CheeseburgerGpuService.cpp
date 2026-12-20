@@ -683,9 +683,11 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     // non-cacheable, so the client gets an uncached view of the same
     // descriptor. Returning the same descriptor instance matters:
     // IOConnectUnmapMemory64 asks for it again to find the mapping.
+    unsigned wc=1;
+    PE_parse_boot_argn("cheeseburger-gpu-wc",&wc,sizeof wc);
     bo->desc->retain();
     *memory=bo->desc;
-    *options=kIOMapAnywhere|kIOMapInhibitCache;
+    *options=kIOMapAnywhere|(wc?kIOMapWriteCombineCache:kIOMapInhibitCache);
     native_adreno_service_stats[18]=*options;
     bo->cpuMapped=true;
     IOLockUnlock(lock_);
@@ -1015,8 +1017,12 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
         return kIOReturnBadArgument;
     if(gRetireLock){IOLockLock(gRetireLock);sweepJobsLocked();IOLockUnlock(gRetireLock);}
     if(s.wait_fence){
-        if(cheeseburger_gpu_engine_wait(uint32_t(s.wait_fence),s.wait_timeout_ns?s.wait_timeout_ns:1000000000ull))
-            return kIOReturnTimeout;
+        const uint64_t waitTimeout=s.wait_timeout_ns?s.wait_timeout_ns:1000000000ull;
+        IOLockUnlock(lock_);
+        const int wrc=cheeseburger_gpu_engine_wait(uint32_t(s.wait_fence),waitTimeout);
+        IOLockLock(lock_);
+        if(!live_||!bos_)return kIOReturnNotReady;
+        if(wrc)return kIOReturnTimeout;
         const IOReturn acquired=maintainImports(true,uint32_t(s.wait_fence));
         if(acquired)return acquired;
         if(gRetireLock){
@@ -1097,10 +1103,16 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
         __asm__ volatile("dsb sy":::"memory");
         if(src)for(unsigned i=0;i<8;++i)native_adreno_ib_head[i]=src[i];
     }
-    // Owned BOs are flushed once at boAlloc() and mapped kIOMapInhibitCache
-    // into userspace via clientMemoryForType(), so userspace stores bypass the
-    // CPU D-cache. Flushing every mapped owned BO on every submit wasted
-    // tens of MiB/submit inside lock_.
+    // Restore targeted cache clean for the submitted command buffer(s) only:
+    // R40 removed all owned-BO flushes and regressed with st=e00002ca at sub=7.
+    // Flushing s.buffers[i] (instead of all 64 owned BOs) fixes the regression
+    // while avoiding tens of MiB/submit of redundant cache maintenance.
+    for(unsigned i=0;i<s.buffer_count;++i){
+        Bo *bo=find(s.buffers[i].handle);
+        if(bo&&bo->cpu&&!bo->imported){
+            flush_dcache((vm_offset_t)bo->cpu,(unsigned)s.buffers[i].bytes,FALSE);
+        }
+    }
     __asm__ volatile("dsb sy":::"memory");
     // The first IB's kernel view lives only for this call, and only after the
     // job's holds exist: a boot-global copy outlived the client BO and Xenops
@@ -1145,7 +1157,12 @@ IOReturn AGXDeviceUserClient::waitFence(const NativeAdrenoAbiWaitFence &w) {
     native_adreno_service_stats[7]=native_adreno_service_stats[7]+1;
     if(!w.fence)return kIOReturnBadArgument;
     uint64_t timeout=w.timeout_ns?w.timeout_ns:1000000ull;
+    // Release lock_ while polling CPU-owned fence memory (aligned with sheng's
+    // lock-outside WaitFence loop) so submits/maps/metadata do not stall.
+    IOLockUnlock(lock_);
     int rc=cheeseburger_gpu_engine_wait(uint32_t(w.fence),timeout);
+    IOLockLock(lock_);
+    if(!live_||!bos_)return kIOReturnNotReady;
     if(rc)return kIOReturnTimeout;
     const IOReturn acquired=maintainImports(true,uint32_t(w.fence));
     if(acquired)return acquired;
