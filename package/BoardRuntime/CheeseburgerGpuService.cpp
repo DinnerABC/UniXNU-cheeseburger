@@ -1002,12 +1002,8 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
       __asm__ volatile("dsb sy":::"memory");
       if(src)for(unsigned i=0;i<8;++i)native_adreno_ib_head[i]=src[i];
     }
-    for(unsigned i=0;i<MaxBo;++i){
-        Bo &b=bos_[i];
-        if(!b.handle||!b.buf)continue;
-        void *p=b.cpu;
-        if(p)flush_dcache((vm_offset_t)p,(unsigned)b.bytes,FALSE);
-    }
+    // Owned BOs are flushed once at boAlloc() and mapped uncached (kIOMapInhibitCache)
+    // to userland; GPU accesses bypass cache, so skip redundant multi-MB flush_dcache per submit.
     __asm__ volatile("dsb sy":::"memory");
     // The first IB's kernel view lives only for this call, and only after the
     // job's holds exist: a boot-global copy outlived the client BO and Xenops
