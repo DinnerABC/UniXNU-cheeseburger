@@ -74,8 +74,14 @@ extern "C" int cheeseburger_dpu_smmu_identity(uint64_t pa,uint32_t bytes){
  const uint32_t id1=rd(0x24);
  d[2]=sctlr0;d[3]=smr0;d[4]=s2cr0;
  if(sctlr0==0xffffffffu||id1==0xffffffffu){d[0]=0xfffffffcu;return -3;}
- // Never take over a stream table the firmware already uses.
- for(unsigned i=0;i<8;++i)if(rd(0x800+4*i)&0x80000000u){d[1]=1;d[0]=0xfffffffbu;return -4;}
+ // Allow adopting the bootloader's own SID 0 entry (smr0=0x80000000, s2cr0 translate);
+ // refuse only unexpected valid entries in other slots.
+ for(unsigned i=0;i<8;++i){
+  const uint32_t smr=rd(0x800+4*i);
+  if(!(smr&0x80000000u))continue;
+  if(i==0&&smr==0x80000000u&&!(s2cr0&0x30000u))continue;
+  d[5]=i;d[6]=smr;d[1]=1;d[0]=0xfffffffbu;return -4;
+ }
  const unsigned banks=id1&0xffu,secure=(id1>>16)&0xffu;
  if(!banks||secure>=banks){d[1]=2;d[0]=0xfffffffau;return -5;}
  const unsigned bank=secure;   // the kit refuses bank < S2
@@ -222,15 +228,21 @@ extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t 
   d[0] = 0xfffffffcu;
   return -3;
  }
+ bool adoptSid0 = false;
  for (unsigned i = 0; i < 8; ++i) {
-  if (rd(0x800 + 4 * i) & 0x80000000u) {
-   d[1] = 1; d[0] = 0xfffffffbu;
-   return -4;
+  const uint32_t smr = rd(0x800 + 4 * i);
+  if (!(smr & 0x80000000u)) continue;
+  if (i == 0 && smr == 0x80000000u && !(s2cr0 & 0x30000u)) {
+   adoptSid0 = true;
+   continue;
   }
+  d[5] = i; d[6] = smr; d[1] = 1; d[0] = 0xfffffffbu;
+  return -4;
  }
  const unsigned banks = id1 & 0xffu, secure = (id1 >> 16) & 0xffu;
  if (!banks || secure >= banks) { d[1] = 2; d[0] = 0xfffffffau; return -5; }
- const unsigned bank = secure;
+ unsigned bank = adoptSid0 ? (s2cr0 & 0xffu) : secure;
+ if (bank >= banks) bank = secure;
  const unsigned stride = (id1 >> 31) ? 0x10000u : 0x1000u;
  const unsigned pages = 1u << (((id1 >> 28) & 7) + 1);
  const uint32_t cb = (pages + bank) * stride;
