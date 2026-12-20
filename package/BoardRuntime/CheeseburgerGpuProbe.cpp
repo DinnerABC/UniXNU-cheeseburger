@@ -126,6 +126,45 @@ static void boostGpuClock(W &cc, unsigned targetMhz){
   actualMhz,targetMhz,preL,lval,frac,preMode,rd(cc,0x0),rd(cc,0x2c),preCfg,rd(cc,0x1074),postGfx);
 }
 
+static void probeGpuVoltage(){
+ // Strictly read-only probe of SPMI PMIC Arbiter (0x800f000), pm8005_s1 (sid=5, 0x1400),
+ // and gfx_mem_acc_corner (0x1fcf004) to confirm exact regulator type/subtype & live voltage.
+ W core; if(!mapw(core,0x800f000,0x1000)){IOLog("CB GPU pwr: core map fail\n");return;}
+ const uint32_t ver=rd(core,0x0);
+ const bool v5=(ver>=0x50000000u);
+ const unsigned mapBase=v5?0x900u:0x800u;
+ const unsigned maxPeriphs=(0x1000u-mapBase)/4u;
+ int apid=-1;
+ for(unsigned i=0;i<maxPeriphs;++i){
+  const uint32_t rv=rd(core,mapBase+4u*i);
+  if(rv && ((rv>>8)&0xfffu)==0x514u){apid=(int)i;break;}
+ }
+ uint32_t memacc=0;
+ W ma; if(mapw(ma,0x1fcf000,0x1000)) memacc=rd(ma,0x4);
+ if(apid<0){IOLog("CB GPU pwr: arb=%x apid=-1 memacc=%x\n",ver,memacc);return;}
+ const unsigned obsOff=v5?(0x80u*(unsigned)apid):(0x8000u*(unsigned)apid);
+ W obs; if(!mapw(obs,0x9400000ULL+(obsOff&~0xfffULL),0x1000)){IOLog("CB GPU pwr: arb=%x apid=%d obs map fail\n",ver,apid);return;}
+ const unsigned rel=obsOff&0xfffu;
+ auto spmiRd=[&](uint8_t reg,uint32_t &out)->int{
+  const uint32_t cmd=(1u<<27)|((uint32_t)reg<<4)|0u; // EXT_READL, 1 byte
+  wr(obs,rel+0x00u,cmd);
+  for(unsigned t=0;t<200;++t){
+   const uint32_t st=rd(obs,rel+0x08u);
+   if(st&1u){
+    if(st&0xeu)return (int)st;
+    out=rd(obs,rel+0x18u)&0xffu;
+    return 0;
+   }
+   IODelay(1);
+  }
+  return -1;
+ };
+ uint32_t ty=0,sub=0,vl=0,vh=0,en=0;
+ int r1=spmiRd(0x04,ty),r2=spmiRd(0x05,sub),r3=spmiRd(0x40,vl),r4=spmiRd(0x41,vh),r5=spmiRd(0x46,en);
+ IOLog("CB GPU pwr: arb=%x apid=%d type=%x/%x v=%x/%x en=%x rc=%d/%d/%d/%d/%d memacc=%x\n",
+  ver,apid,ty,sub,vl,vh,en,r1,r2,r3,r4,r5,memacc);
+}
+
 static void worker(void*,wait_result_t){
  unsigned delay=60;PE_parse_boot_argn("cheeseburger-gpu-probe",&delay,sizeof delay);
  if(delay>600)delay=600;
@@ -164,6 +203,7 @@ static void worker(void*,wait_result_t){
  cb_gpu[62]=(ahb?1u:0u)|(cxOn?2u:0u)|(gxOn?4u:0u)|(gfxOn?8u:0u);
  if(!(gxOn&&gfxOn)){cb_gpu[63]=2;return;}
  unsigned gpuClkMhz=0;
+ probeGpuVoltage();
  if(PE_parse_boot_argn("cheeseburger-gpu-clk",&gpuClkMhz,sizeof gpuClkMhz)&&gpuClkMhz){
   boostGpuClock(cc,gpuClkMhz);
   // Refresh GPUCC snapshot so SHLOG001 records the live post-boost PLL/RCG state.

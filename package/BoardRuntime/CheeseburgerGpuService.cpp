@@ -943,27 +943,26 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
             return kIOReturnBadArgument;
         vas[i]=b.iova;dwords[i]=uint32_t(b.bytes/4);
     }
-    // Read-only hardware walk of every mapped BO (ATOS halts/resumes the
-    // micro-MMU but rings no doorbell). This covers the write target, which is
-    // not part of the submission and was never translated on hardware before.
-    { unsigned n=0;
-      for(unsigned i=0;i<MaxBo&&n<2;++i){ Bo &b=bos_[i];
-        if(!b.handle||!b.mapped)continue;
-        uint64_t pte=0,par=0;int lk=cheeseburger_gpu_smmu_lookup(b.iova,&pte);
-        // When the kit owns CB0 its LiveUpdate already verified this leaf; the
-        // pinned ATOS would halt the micro-MMU and rewrite the live context
-        // right before the CP fetches. Report the mapped physical address.
-        int rc=lk?lk:(cheeseburger_gpu_smmu4k_active()?(par=pte,0):cheeseburger_gpu_smmu_atos(b.iova,&par,nullptr));
-        volatile uint32_t *r=&native_adreno_bo_atos[n*8];
-        r[0]=uint32_t(b.iova);r[1]=uint32_t(b.physical);r[2]=uint32_t(b.physical>>32);
-        r[3]=uint32_t(pte);r[4]=uint32_t(pte>>32);r[5]=uint32_t(par);r[6]=uint32_t(par>>32);
-        r[7]=uint32_t(uint16_t(uint32_t(rc)));
-        static unsigned boAtosLogCount;
-        if(rc||boAtosLogCount++<32)IOLog("CB GPU engine: bo atos%d iova=%llx pa=%llx pte=%llx rc=%d par=%llx\n",
-         n,(unsigned long long)b.iova,(unsigned long long)b.physical,
-         (unsigned long long)pte,rc,(unsigned long long)par);
-        ++n; }
-      native_adreno_bo_atos[16]=n; }
+    // Read-only hardware walk of mapped BOs (only first 4 submits when SMMU4K is active).
+    { static unsigned boAtosSubmits;
+      const bool smmu4k=cheeseburger_gpu_smmu4k_active()!=0;
+      if(!smmu4k||boAtosSubmits++<4){
+        unsigned n=0;
+        for(unsigned i=0;i<MaxBo&&n<2;++i){ Bo &b=bos_[i];
+          if(!b.handle||!b.mapped)continue;
+          uint64_t pte=0,par=0;int lk=cheeseburger_gpu_smmu_lookup(b.iova,&pte);
+          int rc=lk?lk:(smmu4k?(par=pte,0):cheeseburger_gpu_smmu_atos(b.iova,&par,nullptr));
+          volatile uint32_t *r=&native_adreno_bo_atos[n*8];
+          r[0]=uint32_t(b.iova);r[1]=uint32_t(b.physical);r[2]=uint32_t(b.physical>>32);
+          r[3]=uint32_t(pte);r[4]=uint32_t(pte>>32);r[5]=uint32_t(par);r[6]=uint32_t(par>>32);
+          r[7]=uint32_t(uint16_t(uint32_t(rc)));
+          static unsigned boAtosLogCount;
+          if(rc||boAtosLogCount++<8)IOLog("CB GPU engine: bo atos%d iova=%llx pa=%llx pte=%llx rc=%d par=%llx\n",
+           n,(unsigned long long)b.iova,(unsigned long long)b.physical,
+           (unsigned long long)pte,rc,(unsigned long long)par);
+          ++n; }
+        native_adreno_bo_atos[16]=n;
+      } }
     // Read-only check that the CP can read the page its commands will write.
     // A failed kick abandons the engine inside the helper (gEngineSubmitFailed),
     // so nothing touches the bus or rings a doorbell afterwards.
@@ -1004,7 +1003,7 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
     }
     for(unsigned i=0;i<MaxBo;++i){
         Bo &b=bos_[i];
-        if(!b.handle||!b.buf)continue;
+        if(!b.handle||!b.buf||!b.mapped)continue;
         void *p=b.cpu;
         if(p)flush_dcache((vm_offset_t)p,(unsigned)b.bytes,FALSE);
     }
