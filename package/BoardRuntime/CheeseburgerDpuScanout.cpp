@@ -155,6 +155,245 @@ restore:
  return int(d[0]);
 }
 
+// Persistent display-bank SMMU stage-1 mapping (cheeseburger-dpu-smmu=2),
+// modelled after UniXNU-sheng's dpu-scanout=2. Keeps 0x40000000..0xffffffff
+// identity-mapped so the firmware GOP keeps scanning out unchanged, and adds
+// kDpuSlots 16 MiB windows starting at kDpuWindow (0x10000000) to map
+// scattered IOSurface 4 KiB pages into contiguous 32-bit IOVAs for MDP5.
+namespace {
+constexpr uint32_t kPersWindow = 0x10000000u;
+constexpr unsigned kPersSlots = 4;
+constexpr uint32_t kPersSlotBytes = 16u << 20;
+constexpr uint32_t kPersSlotTables = kPersSlotBytes >> 21; // 8 L3 tables (2 MiB each)
+constexpr uint32_t kPersFaultMask = 0xc00001feu;
+
+IOBufferMemoryDescriptor *gPersDesc = nullptr;
+uint64_t *gPersTables = nullptr;
+uint32_t gPersCb = 0;
+unsigned gPersOas = 36;
+unsigned gPersNextSlot = 0;
+IOLock *gPersLock = nullptr;
+bool gPersActive = false;
+
+void persClean(const void *start, size_t length) {
+ const uintptr_t base = reinterpret_cast<uintptr_t>(start) & ~uintptr_t(63);
+ const uintptr_t end = reinterpret_cast<uintptr_t>(start) + length;
+ for (uintptr_t a = base; a < end; a += 64) {
+  __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+ }
+ __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool persTlbFlush(uint32_t cb) {
+ wr(cb + 0x618, 0u); // TLBIALL
+ wr(cb + 0x7f0, 0u); // TLBSYNC
+ for (unsigned spin = 0; spin < 100000; ++spin) {
+  if (!(rd(cb + 0x7f4) & 1u)) return true;
+ }
+ return false;
+}
+} // namespace
+
+extern "C" bool cheeseburger_dpu_smmu_is_persistent(void) {
+ return gPersActive;
+}
+
+extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t gopBytes) {
+ auto &d = native_adreno_dpu;
+ for (unsigned i = 0; i < 16; ++i) d[i] = 0;
+ if (gPersActive) return 0;
+ if (!gopPa || !gopBytes || (gopPa & 4095) ||
+     gopPa < 0x40000000ull || gopPa + gopBytes > 0x100000000ull) {
+  d[0] = 0xffffffffu;
+  return -1;
+ }
+ if (!gV) {
+  IODeviceMemory *m = IODeviceMemory::withRange(MmssBase, MmssBytes);
+  gMap = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  OSSafeReleaseNULL(m);
+  gV = gMap ? (volatile uint32_t *)gMap->getVirtualAddress() : nullptr;
+ }
+ if (!gV) { d[0] = 0xfffffffdu; return -2; }
+
+ const uint32_t sctlr0 = rd(0x0), smr0 = rd(0x800), s2cr0 = rd(0xc00);
+ const uint32_t id1 = rd(0x24), id2 = rd(0x28);
+ d[2] = sctlr0; d[3] = smr0; d[4] = s2cr0;
+ if (sctlr0 == 0xffffffffu || id1 == 0xffffffffu || id2 == 0xffffffffu) {
+  d[0] = 0xfffffffcu;
+  return -3;
+ }
+ for (unsigned i = 0; i < 8; ++i) {
+  if (rd(0x800 + 4 * i) & 0x80000000u) {
+   d[1] = 1; d[0] = 0xfffffffbu;
+   return -4;
+  }
+ }
+ const unsigned banks = id1 & 0xffu, secure = (id1 >> 16) & 0xffu;
+ if (!banks || secure >= banks) { d[1] = 2; d[0] = 0xfffffffau; return -5; }
+ const unsigned bank = secure;
+ const unsigned stride = (id1 >> 31) ? 0x10000u : 0x1000u;
+ const unsigned pages = 1u << (((id1 >> 28) & 7) + 1);
+ const uint32_t cb = (pages + bank) * stride;
+ if (cb + 0x800 > MmssBytes) { d[1] = 3; d[0] = 0xfffffff9u; return -6; }
+
+ CheeseburgerGpu::IdWidths iw;
+ unsigned oas = CheeseburgerGpu::decodeIdWidths(id2, iw) ? iw.oas : 36;
+ if (oas < 32) oas = 32;
+ if (oas > 48) oas = 48;
+ gPersOas = oas;
+ const uint32_t pasize = (oas >= 48) ? 5u : (oas >= 44) ? 4u : (oas >= 42) ? 3u :
+                         (oas >= 40) ? 2u : (oas >= 36) ? 1u : 0u;
+
+ const size_t tableBytes = (2 + kPersSlots * kPersSlotTables) * 4096;
+ if (!gPersLock) gPersLock = IOLockAlloc();
+ if (!gPersDesc) {
+  gPersDesc = IOBufferMemoryDescriptor::inTaskWithOptions(
+      kernel_task,
+      kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
+      tableBytes, 4096);
+ }
+ if (!gPersLock || !gPersDesc) { d[1] = 4; d[0] = 0xfffffff8u; return -7; }
+ IOByteCount seg = 0;
+ const uint64_t l1Pa = gPersDesc->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+ uint64_t *l1 = static_cast<uint64_t *>(gPersDesc->getBytesNoCopy());
+ if (!l1 || !l1Pa || (l1Pa & 4095) || seg < tableBytes ||
+     (l1Pa + tableBytes > (1ull << oas))) {
+  d[1] = 5; d[0] = 0xfffffff7u;
+  return -8;
+ }
+ bzero(l1, tableBytes);
+ // Normal non-cacheable (MAIR attr 0 = 0x44), AF=1, AP[2:1]=RW (EL0/EL1).
+ const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
+ l1[0] = l1Pa | 3ULL;                          // self-ref for L0->L1 and L1->L2
+ l1[1] = 0x40000000ULL | attrs | 1ULL;         // 1 GiB identity block [1 GiB, 2 GiB)
+ l1[2] = 0x80000000ULL | attrs | 1ULL;         // 1 GiB identity block [2 GiB, 3 GiB)
+ l1[3] = 0xc0000000ULL | attrs | 1ULL;         // 1 GiB identity block [3 GiB, 4 GiB)
+ for (uint32_t t = 0; t < kPersSlots * kPersSlotTables; ++t) {
+  l1[(kPersWindow >> 21) + t] = (l1Pa + (2 + t) * 4096ULL) | 3ULL;
+ }
+ persClean(l1, tableBytes);
+
+ const uint32_t oldCbar = rd(0x1000 + 4 * bank);
+ const uint32_t oldCba2r = rd(0x1800 + 4 * bank);
+ const uint32_t oldCb[6] = {
+     rd(cb + 0x0), rd(cb + 0x20), rd(cb + 0x24),
+     rd(cb + 0x10), rd(cb + 0x30), rd(cb + 0x38)
+ };
+ auto restoreAll = [&](uint32_t err, uint32_t stage) {
+  wr(cb + 0x0, oldCb[0]);
+  wr(cb + 0x20, oldCb[1]); wr(cb + 0x24, oldCb[2]);
+  wr(cb + 0x10, oldCb[3]); wr(cb + 0x30, oldCb[4]);
+  wr(cb + 0x38, oldCb[5]);
+  const uint32_t fsr = rd(cb + 0x58);
+  if (fsr & (1u << 30)) wr(cb + 0x8, 1u);
+  if (fsr & kPersFaultMask) wr(cb + 0x58, fsr);
+  persTlbFlush(cb);
+  wr(0x0, sctlr0);
+  wr(0x800, smr0);
+  wr(0xc00, s2cr0);
+  wr(0x1000 + 4 * bank, oldCbar);
+  wr(0x1800 + 4 * bank, oldCba2r);
+  d[1] = stage; d[0] = err;
+  d[13] = rd(0x0); d[14] = rd(0x800); d[15] = rd(0xc00);
+ };
+
+ wr(cb + 0x0, 0u);
+ wr(0x1800 + 4 * bank, 1u);                    // CBA2R: VA64
+ wr(0x1000 + 4 * bank, 0x1f300u);              // CBAR: S1_TRANS_S2_BYPASS (matches kgsl)
+ wr(cb + 0x20, uint32_t(l1Pa));
+ wr(cb + 0x24, uint32_t(l1Pa >> 32));
+ wr(cb + 0x10, pasize | (7u << 15));           // TCR2: PASIZE + SEP=7
+ wr(cb + 0x30, 32u | (1u << 23));              // TCR: T0SZ=32, EPD1=1
+ wr(cb + 0x38, 0x44u);                         // MAIR0: Normal non-cacheable
+ if (rd(cb + 0x20) != uint32_t(l1Pa) || rd(cb + 0x30) != (32u | (1u << 23))) {
+  restoreAll(0xfffffff6u, 6);
+  return -9;
+ }
+ if (!persTlbFlush(cb)) { restoreAll(0xfffffff5u, 7); return -10; }
+
+ wr(0xc00, bank);
+ if (rd(0xc00) != bank) { restoreAll(0xfffffff4u, 8); return -11; }
+ wr(0x800, 0x80000000u);
+ if (rd(0x800) != 0x80000000u) { restoreAll(0xfffffff3u, 9); return -12; }
+ wr(0x0, (sctlr0 & ~(1u | (3u << 14) | (1u << 13))) | 0x1c36u);
+ wr(cb + 0x0, 1u | (1u << 5) | (1u << 6));     // M | CFRE | CFIE
+
+ uint32_t latched = 0, latchUs = 0;
+ const int mrc = native_legacy_mdp_flush_latch(&latched, &latchUs);
+ d[7] = latched; d[8] = latchUs; d[11] = mrc == 0 ? 1u : 0u;
+ uint32_t fsr = 0;
+ for (unsigned us = 0; us < 50000; us += 500) {
+  fsr = rd(cb + 0x58);
+  if (fsr & kPersFaultMask) break;
+  IODelay(500);
+ }
+ d[9] = fsr;
+ if (fsr & kPersFaultMask) {
+  d[5] = rd(cb + 0x60); d[6] = rd(cb + 0x68);
+  restoreAll(0xfffffff2u, 10);
+  d[12] = 1;
+  return -13;
+ }
+
+ gPersTables = l1;
+ gPersCb = cb;
+ gPersNextSlot = 0;
+ gPersActive = true;
+ d[0] = 0; d[1] = 0x80u | bank;
+ d[12] = 0; // persistent: intentionally NOT restored
+ d[13] = rd(0x0); d[14] = rd(0x800); d[15] = rd(0xc00);
+ return 0;
+}
+
+extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
+    IOMemoryDescriptor *memory, uint64_t activeBytes, uint32_t *outSlot) {
+ if (!gPersActive || !gPersTables || !gPersLock || !memory ||
+     !activeBytes || activeBytes > kPersSlotBytes) {
+  return 0;
+ }
+ const uint64_t totalLen = memory->getLength();
+ if (activeBytes > totalLen) return 0;
+ const uint64_t mapBytes = (activeBytes + 4095ull) & ~4095ull;
+ if (mapBytes > kPersSlotBytes) return 0;
+ const unsigned pageCount = unsigned(mapBytes >> 12);
+ const unsigned slotEntries = kPersSlotTables * 512;
+ if (pageCount > slotEntries) return 0;
+
+ const unsigned slot = gPersNextSlot;
+ uint64_t *l3 = gPersTables + 1024 + size_t(slot) * slotEntries;
+ const uint64_t attrs = (1ULL << 10) | (1ULL << 6) | 3ULL;
+ const uint64_t paLimit = 1ULL << gPersOas;
+
+ unsigned idx = 0;
+ uint64_t off = 0;
+ while (off < mapBytes) {
+  IOByteCount segLen = 0;
+  const IOPhysicalAddress pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+  if (!pa || !segLen || (pa & 4095)) return 0;
+  uint64_t remain = mapBytes - off;
+  if (segLen > remain) segLen = remain;
+  uint64_t chunk = 0;
+  while (chunk < segLen && idx < pageCount) {
+   const uint64_t p = uint64_t(pa) + chunk;
+   if (p >= paLimit) return 0;
+   l3[idx++] = p | attrs;
+   chunk += 4096;
+  }
+  off += chunk;
+ }
+ while (idx < slotEntries) l3[idx++] = 0;
+ persClean(l3, kPersSlotTables * 4096);
+
+ IOLockLock(gPersLock);
+ const bool synced = persTlbFlush(gPersCb);
+ IOLockUnlock(gPersLock);
+ if (!synced) return 0;
+
+ gPersNextSlot = (slot + 1) % kPersSlots;
+ if (outSlot) *outSlot = slot;
+ return kPersWindow + slot * kPersSlotBytes;
+}
+
 // Read-only capture of the firmware's display SMMU context, following sagit's
 // Display::MMU::capture: no SMR/S2CR/SCTLR or pipe writes. It records the
 // selected context, its TTBR/TCR/MAIR, and the translation of the address the

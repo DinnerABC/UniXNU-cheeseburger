@@ -41,6 +41,9 @@ extern "C" void native_legacy_retirement_observed(IOService *);
 // Display-bank SMMU migration step (CheeseburgerDpuScanout.cpp): identity-map
 // the firmware buffer through the MMSS SMMU's MDP context, then restore.
 extern "C" int cheeseburger_dpu_smmu_identity(uint64_t,uint32_t);
+extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t,uint32_t);
+extern "C" bool cheeseburger_dpu_smmu_is_persistent(void);
+extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(IOMemoryDescriptor *,uint64_t,uint32_t *);
 extern volatile uint32_t native_adreno_dpu[16];
 extern "C" volatile uint64_t native_adreno_service_stats[20] __attribute__((weak_import));
 // Scanout writes go through a cacheable mapping and are cleaned once per frame:
@@ -129,15 +132,26 @@ static bool commitTimed(uint32_t addr,uint32_t stride,uint32_t *latchUs){
  for(unsigned i=0;i<2000;++i){if(rd(pipeOff+0xa4)==addr){if(latchUs)*latchUs=i*50;return true;}IODelay(50);}
  restore(gopAddr,gopStride);return false;
 }
-// Present a contiguous surface without copying; false means "use the copy".
+// Present a contiguous surface directly, or a scattered IOSurface through the
+// persistent dpu-smmu=2 IOVA slot ring; false means "use the copy".
 static bool present(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t gop){
  if(!memory||!stride||!width||!height)return false;
  if(!prepare(gop))return false;
  const uint64_t active=stride*(uint64_t)height;
  if(active>(uint64_t)memory->getLength()||stride>0xffffu)return false;
  IOByteCount len=0;IOPhysicalAddress pa=memory->getPhysicalSegment(0,&len,kIOMemoryMapperNone);
- // MDP SRC0 is 32-bit; a truncated physical address would scan unrelated memory.
- if(!pa||(pa>>32)||len<active)return false;
+ uint32_t addr=0;
+ bool viaSmmu=false;
+ if(pa&&!(pa>>32)&&len>=active){
+  addr=(uint32_t)pa;
+ }else if(cheeseburger_dpu_smmu_is_persistent()){
+  uint32_t slot=0;
+  addr=cheeseburger_dpu_smmu_map_surface(memory,active,&slot);
+  if(!addr)return false;
+  viaSmmu=true;
+ }else{
+  return false;
+ }
  // Clean CPU dcache before MDP5 DMA fetch so software-rendered surfaces are visible in DRAM.
  if(IOMemoryMap *m=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache)){
   if(m->getVirtualAddress()){
@@ -147,9 +161,9 @@ static bool present(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,ui
   }
   m->release();
  }
- if((uint32_t)pa==lastAddr)return true;             // same buffer as last frame
- if(!commit((uint32_t)pa,(uint32_t)stride))return false;
- lastAddr=(uint32_t)pa;return true;
+ if(!viaSmmu&&addr==lastAddr)return true;
+ if(!commit(addr,(uint32_t)stride))return false;
+ lastAddr=addr;return true;
 }
 }
 // Display-bank SMMU hand-off hook: re-commit the pipe that already scans the
@@ -482,13 +496,20 @@ public:
         { static bool dpuTried=false;
           if(!dpuTried){dpuTried=true;
             unsigned on=1;PE_parse_boot_argn("cheeseburger-dpu-smmu",&on,sizeof on);
-            if(on){
+            if(on==1){
               const int drc=cheeseburger_dpu_smmu_identity(uint32_t(video.v_baseAddr),
                   uint32_t(uint64_t(video.v_rowBytes)*video.v_height));
               IOLog("CB DISP dpu smmu rc=%d stage=%u sctlr=%x/%x smr=%x/%x s2cr=%x/%x latch=%uus restore=%u\n",
                   drc,native_adreno_dpu[1],native_adreno_dpu[2],native_adreno_dpu[13],
                   native_adreno_dpu[3],native_adreno_dpu[14],native_adreno_dpu[4],native_adreno_dpu[15],
                   native_adreno_dpu[6],native_adreno_dpu[12]);
+            }else if(on==2){
+              const int drc=cheeseburger_dpu_smmu_enable_persistent(uint32_t(video.v_baseAddr),
+                  uint32_t(uint64_t(video.v_rowBytes)*video.v_height));
+              IOLog("CB DISP dpu smmu2 rc=%d stage=%u sctlr=%x/%x smr=%x/%x s2cr=%x/%x latched=%x latch=%uus fsr=%x restore=%u\n",
+                  drc,native_adreno_dpu[1],native_adreno_dpu[2],native_adreno_dpu[13],
+                  native_adreno_dpu[3],native_adreno_dpu[14],native_adreno_dpu[4],native_adreno_dpu[15],
+                  native_adreno_dpu[7],native_adreno_dpu[8],native_adreno_dpu[9],native_adreno_dpu[12]);
             }
           } }
         // Optional diagnostic GPU->compositor marker hook (opt-in via cheeseburger-gpu-paint=1).
