@@ -1,13 +1,13 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2238,6 +2238,30 @@
+@@ -2238,6 +2238,40 @@
  	/* Use excpath, which contains the copyin-ed exec path */
  	DTRACE_PROC1(exec, uintptr_t, excpath);
  
 +	/* Boot-arg controlled block for AegirPoster.appex crash/respawn loop. */
 +	{
 +		static int block_aegir = -1;
-+		static int block_aegir_logs = 0;
++		static int block_aegir_hits = 0;
 +		if (block_aegir < 0) {
 +			int v = 0;
 +			block_aegir = (PE_parse_boot_argn("cb-block-aegir", &v, sizeof(v)) && v == 1) ? 1 : 0;
@@ -18,10 +18,20 @@
 +			size_t suffix_len = sizeof(suffix) - 1;
 +			if (path_len >= suffix_len &&
 +			    strcmp(excpath + path_len - suffix_len, suffix) == 0) {
-+				if (block_aegir_logs < 5) {
-+					block_aegir_logs++;
-+					printf("cb-block-aegir: blocked %s (%d)\n", excpath, block_aegir_logs);
++				int hits = OSIncrementAtomic(&block_aegir_hits) + 1;
++				int delay_ticks = hz / 2;
++				if (hits >= 7) {
++					delay_ticks = 4 * hz;
++				} else if (hits >= 5) {
++					delay_ticks = 2 * hz;
++				} else if (hits >= 3) {
++					delay_ticks = hz;
 +				}
++				if (hits <= 5 || (hits % 20) == 0) {
++					printf("cb-block-aegir: blocked %s (hit=%d backoff=%dms)\n",
++					    excpath, hits, (delay_ticks * 1000) / hz);
++				}
++				(void)tsleep(&block_aegir, PUSER | PCATCH, "cb_aegir", delay_ticks);
 +				error = ENOENT;
 +				goto bad_notrans;
 +			}

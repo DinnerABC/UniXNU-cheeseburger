@@ -36,9 +36,11 @@ static const char cb_lite_jobs[]=
  "com.apple.driverkitd,com.apple.vmd,com.apple.corevm.vmd,com.apple.voicemail.vmd,"
  "com.apple.fairplayd.H2,com.apple.WirelessRadioManager,com.apple.WirelessRadioManagerd,"
  "com.apple.contextstored,com.apple.aggregated,"
- "com.apple.healthd,com.apple.findmydeviced,"
+ "com.apple.healthd,com.apple.findmydeviced,com.apple.icloud.findmydeviced,"
  "com.apple.rtcreportingd,com.apple.ap.promotedcontentd,com.apple.fitcored,"
- "com.apple.adprivacyd,com.apple.geod,com.apple.backupd,"
+ "com.apple.SeymourServices.fitcored,com.apple.fitness.fitcored,"
+ "com.apple.adprivacyd,com.apple.ap.adprivacyd,com.apple.adtrackingd,"
+ "com.apple.geod,com.apple.backupd,com.apple.suggestd,"
  "com.apple.NanoUniverse.AegirProxyApp.AegirPoster,com.apple.NanoUniverse.AegirProxyApp";
 static char cb_policy_buf[4096];
 
