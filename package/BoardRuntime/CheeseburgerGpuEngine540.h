@@ -193,12 +193,12 @@ public:
         rec.seq = sequence;
         if (!ready()) { rec.stage = 1; return -1; }
         if (!sequence || sequence <= issued || count > MaxIbs || (count && !ibs) ||
-            (prelude && (!prelude->va || (prelude->va & 3) || !prelude->dwords || prelude->dwords > 0x3fff)) ||
+            (prelude && (!prelude->va || (prelude->va & 3) || !prelude->dwords || prelude->dwords > 0xfffff)) ||
             (inlineWords && (!inlineCount || inlineCount > StageDwords / 2)) || (!inlineWords && inlineCount)) {
             rec.stage = 1; return -1;
         }
         for (uint32_t i = 0; i < count; ++i)
-            if (!ibs[i].va || (ibs[i].va & 3) || !ibs[i].dwords || ibs[i].dwords > 0x3fff) {
+            if (!ibs[i].va || (ibs[i].va & 3) || !ibs[i].dwords || ibs[i].dwords > 0xfffff) {
                 rec.stage = 1; return -1;
             }
         // The CPU has waited for every earlier fence, so the consumer cursor is

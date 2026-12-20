@@ -1943,7 +1943,8 @@ extern "C" int cheeseburger_gpu_engine_submit(const uint64_t *vas,const uint32_t
  // wedged the system before it could log, so the pre-kick path stays the
  // verified read-only one. Core domains are not rewritten on a live CP.
  int pwr=cheeseburger_gpu_pre_kick();
- IOLog("CB GPU engine: pre pwr=%d rb=%x/%x sp=%x/%x>%x/%x me/vbif=%x st=%x micro=%x/%d\n",pwr,
+ static unsigned preLogCount;
+ if(pwr||preLogCount++<16)IOLog("CB GPU engine: pre pwr=%d rb=%x/%x sp=%x/%x>%x/%x me/vbif=%x st=%x micro=%x/%d\n",pwr,
   native_adreno_pwr[0],native_adreno_pwr[1],native_adreno_pwr[2],native_adreno_pwr[3],
   native_adreno_pwr[4],native_adreno_pwr[5],native_adreno_pwr[6],native_adreno_pwr[7],
   native_adreno_pwr[8],(int)native_adreno_pwr[9]);
@@ -1976,7 +1977,8 @@ extern "C" int cheeseburger_gpu_engine_submit(const uint64_t *vas,const uint32_t
  native_adreno_submit_atos_rc=uint32_t(atosRc);
  native_adreno_submit_atos_par=atosPar;native_adreno_submit_atos_expect=atosExpect;
  native_adreno_submit_atos_pte=atosPte;
- if(count)IOLog("CB GPU engine: atos rc=%d par=%llx expect=%llx pte=%llx\n",atosRc,atosPar,atosExpect,atosPte);
+ static unsigned atosLogCount;
+ if(count&&(atosRc||atosLogCount++<16))IOLog("CB GPU engine: atos rc=%d par=%llx expect=%llx pte=%llx\n",atosRc,atosPar,atosExpect,atosPte);
  if(atosRc){
   native_adreno_submit_rc=atosRc;native_adreno_submit_stage=0x81;native_adreno_submit_seq=s;
   IOLockUnlock(gSubmitLock);return atosRc;
@@ -2033,7 +2035,7 @@ extern "C" int cheeseburger_gpu_engine_submit(const uint64_t *vas,const uint32_t
  int rc=gEngine540->submit(ibs,count,s,1000000,rec);
  if(rc==0){gFenceSeq=s;*seq=s;}
  else {
-  gEngineSubmitFailed=true;
+  if(!(rc==-1&&rec.stage==1))gEngineSubmitFailed=true;
   native_adreno_submit_rc=rc;native_adreno_submit_stage=rec.stage;
   // No post-doorbell MMIO read happened: the IRQ fields are unknown, not zero.
   native_adreno_submit_irq=0xffffffffu;native_adreno_submit_cpirq=0xffffffffu;

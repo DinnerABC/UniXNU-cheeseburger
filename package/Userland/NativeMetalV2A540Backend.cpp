@@ -831,6 +831,7 @@ struct NmV2Device {
         }
 
         liveKernelBos++;
+        liveVaCacheDirty = true;
         return true;
     }
 
@@ -868,6 +869,7 @@ struct NmV2Device {
         out.cpuPtr = reinterpret_cast<void *>(static_cast<uintptr_t>(hostAddr));
         out.imported = true;
         liveKernelBos++;
+        liveVaCacheDirty = true;
         return true;
     }
 
@@ -891,6 +893,7 @@ struct NmV2Device {
             freeIovaLocked(freedIova, freedBytes);
         }
         if (liveKernelBos > 0) liveKernelBos--;
+        liveVaCacheDirty = true;
         bo = {};
     }
 
@@ -1000,7 +1003,7 @@ struct NmV2Device {
         // CheeseburgerGpuEngine540::submit rejects any single IB > 0x3fff dwords
         // (stage=1, rc=-1 -> permanent gEngineSubmitFailed). Split larger IBs at
         // exact PM4 Type-4/Type-7 packet boundaries so every chunk stays <= 0x3c00.
-        static constexpr uint32_t kMaxChunkWords = 0x3c00u;
+        static constexpr uint32_t kMaxChunkWords = 0x7fff0u;
         if (wordCount <= kMaxChunkWords) {
             return submitSingleIbChunkLocked(wordCount, outFence);
         }
@@ -1078,23 +1081,26 @@ struct NmV2Device {
     void flushAllGpuMappedResourcesLocked() {
         for (auto &kv : resources) {
             auto &r = kv.second;
-            if (!r.isViewOrHeapChild && r.gpuMapped && r.info.cpu_ptr && r.info.size_bytes > 0) {
-                sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
-                telemetry.cache_clean_calls++;
-                telemetry.cache_clean_bytes += r.info.size_bytes;
-            }
+            if (r.isViewOrHeapChild || !r.gpuMapped || !r.info.cpu_ptr || r.info.size_bytes == 0) continue;
+            // Imported BOs (IOSurface backing) are cleaned & invalidated by kernel maintainImports(false) on every submit.
+            if (r.ownsKernelBo && r.kernelBo.imported) continue;
+            sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
+            telemetry.cache_clean_calls++;
+            telemetry.cache_clean_bytes += r.info.size_bytes;
         }
     }
 
     void invalidateGpuDirtyResourcesLocked() {
         for (auto &kv : resources) {
             auto &r = kv.second;
-            if (r.gpuDirty && r.info.cpu_ptr && r.info.size_bytes > 0) {
-                sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
-                r.gpuDirty = false;
-                telemetry.cache_invalidate_calls++;
-                telemetry.cache_invalidate_bytes += r.info.size_bytes;
-            }
+            if (!r.gpuDirty) continue;
+            r.gpuDirty = false;
+            if (!r.info.cpu_ptr || r.info.size_bytes == 0) continue;
+            // Imported BOs are invalidated by kernel maintainImports(true) on WaitFence.
+            if (r.ownsKernelBo && r.kernelBo.imported) continue;
+            sys_dcache_flush(r.info.cpu_ptr, static_cast<size_t>(r.info.size_bytes));
+            telemetry.cache_invalidate_calls++;
+            telemetry.cache_invalidate_bytes += r.info.size_bytes;
         }
     }
 
@@ -1188,24 +1194,39 @@ struct NmV2Device {
         return eventBo.iova ? (eventBo.iova + kDummyGpuOffset) : 0ULL;
     }
 
-    bool isGpuVaLiveLocked(uint64_t va) const {
-        if (!va) return false;
-        if (eventBo.iova && va >= eventBo.iova && va < eventBo.iova + eventBo.bytes) {
-            return true;
+    mutable bool liveVaCacheDirty = true;
+    mutable std::vector<std::pair<uint64_t, uint64_t>> liveVaCache;
+
+    void rebuildLiveVaCacheLocked() const {
+        liveVaCache.clear();
+        liveVaCache.reserve(slabs.size() + 64);
+        if (eventBo.iova && eventBo.bytes) {
+            liveVaCache.emplace_back(eventBo.iova, eventBo.iova + eventBo.bytes);
         }
         for (const auto &slab : slabs) {
-            if (slab.bo.iova && va >= slab.bo.iova && va < slab.bo.iova + slab.bo.bytes) {
-                return true;
+            if (slab.bo.iova && slab.bo.bytes) {
+                liveVaCache.emplace_back(slab.bo.iova, slab.bo.iova + slab.bo.bytes);
             }
         }
         for (const auto &kv : resources) {
             const auto &r = kv.second;
-            if (r.ownsKernelBo && r.gpuMapped && r.kernelBo.iova &&
-                va >= r.kernelBo.iova && va < r.kernelBo.iova + r.kernelBo.bytes) {
-                return true;
+            if (r.ownsKernelBo && r.gpuMapped && r.kernelBo.iova && r.kernelBo.bytes) {
+                liveVaCache.emplace_back(r.kernelBo.iova, r.kernelBo.iova + r.kernelBo.bytes);
             }
         }
-        return false;
+        std::sort(liveVaCache.begin(), liveVaCache.end());
+        liveVaCacheDirty = false;
+    }
+
+    bool isGpuVaLiveLocked(uint64_t va) const {
+        if (!va) return false;
+        if (liveVaCacheDirty) rebuildLiveVaCacheLocked();
+        auto it = std::upper_bound(
+            liveVaCache.begin(), liveVaCache.end(), va,
+            [](uint64_t needle, const std::pair<uint64_t, uint64_t> &rng) { return needle < rng.first; });
+        if (it == liveVaCache.begin()) return false;
+        --it;
+        return va >= it->first && va < it->second;
     }
 };
 
@@ -3897,6 +3918,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     if (dev->lastSubmittedFence > dev->lastCompletedFence) {
         dev->waitFenceLocked(dev->lastSubmittedFence, 2000000000ULL);
     }
+    dev->liveVaCacheDirty = true;
 
     // Phase 1: Execute coherent CPU blit / clear / event ops and flush dcache for GPU visibility.
     for (const auto &op : batch->ops) {

@@ -954,7 +954,8 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
         r[0]=uint32_t(b.iova);r[1]=uint32_t(b.physical);r[2]=uint32_t(b.physical>>32);
         r[3]=uint32_t(pte);r[4]=uint32_t(pte>>32);r[5]=uint32_t(par);r[6]=uint32_t(par>>32);
         r[7]=uint32_t(uint16_t(uint32_t(rc)));
-        IOLog("CB GPU engine: bo atos%d iova=%llx pa=%llx pte=%llx rc=%d par=%llx\n",
+        static unsigned boAtosLogCount;
+        if(rc||boAtosLogCount++<32)IOLog("CB GPU engine: bo atos%d iova=%llx pa=%llx pte=%llx rc=%d par=%llx\n",
          n,(unsigned long long)b.iova,(unsigned long long)b.physical,
          (unsigned long long)pte,rc,(unsigned long long)par);
         ++n; }
