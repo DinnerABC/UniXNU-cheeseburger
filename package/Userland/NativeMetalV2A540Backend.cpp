@@ -559,7 +559,36 @@ enum class BatchOpKind : uint8_t {
     SetGraphicsBindless,
     DrawPrimitives,
     DrawIndexedPrimitives,
+    BindComputePipeline,
+    DispatchCompute,
     Barrier,
+};
+
+struct RecordedComputePipeline {
+    uint64_t shaderId = 0;
+    uint64_t shaderOffset = 0;
+    uint32_t constlenVec4s = 0;
+    uint32_t fullRegs = 0;
+    uint32_t halfRegs = 0;
+    uint32_t branchstack = 0;
+    uint32_t instrlen = 0;
+    uint32_t sharedSizeBytes = 0;
+    uint32_t threadsizeMode = 0;
+    uint32_t reflectFlags = 0;
+    uint32_t localIdRegid = 0xfcu;
+    uint32_t wgidConstid = 0xfcu;
+    uint32_t wgsizeConstid = 0xfcu;
+    uint32_t wgoffsetConstid = 0xfcu;
+    uint64_t pvtId = 0;
+    uint32_t pvtmemPerItem = 0;
+    uint32_t pvtmemTotal = 0;
+};
+
+struct RecordedComputeDispatch {
+    uint32_t gx = 0, gy = 0, gz = 0;
+    uint32_t lx = 0, ly = 0, lz = 0;
+    bool hasSsbo = false;
+    std::vector<uint8_t> pushConsts;
 };
 
 struct RecordedPipeline {
@@ -1225,6 +1254,8 @@ struct NmV2CommandBatch {
     std::vector<RecordedGraphicsConst> graphicsConsts;
     std::vector<RecordedShaderUbo> shaderUbos;
     std::vector<RecordedBindless> bindlessBinds;
+    std::vector<RecordedComputePipeline> computePipelines;
+    std::vector<RecordedComputeDispatch> computeDispatches;
     std::unordered_set<uint64_t> writtenTokens;
     uint32_t blitOps = 0;
     uint32_t renderPasses = 0;
@@ -2340,6 +2371,118 @@ static void emitGraphicsConstA540(Pm4Writer &w, const RecordedGraphicsConst &gc)
     }
 }
 
+static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
+                                      const RecordedComputePipeline &cp,
+                                      const RecordedComputeDispatch &cd) {
+    uint64_t shaderVa = 0;
+    if (cp.shaderId) {
+        auto it = dev->resources.find(cp.shaderId);
+        if (it != dev->resources.end() && it->second.gpuMapped && it->second.info.gpu_va) {
+            shaderVa = it->second.info.gpu_va + cp.shaderOffset;
+        }
+    }
+    if (!shaderVa || !cd.gx || !cd.gy || !cd.gz || !cd.lx || !cd.ly || !cd.lz) return;
+
+    const enum a3xx_threadsize thrsz = cp.threadsizeMode ? FOUR_QUADS : TWO_QUADS;
+    const uint32_t instrlen = (cp.instrlen > 32u) ? 0u : cp.instrlen;
+    const uint32_t constlen = (cp.constlenVec4s + 3u) / 4u;
+    const uint32_t halfRegFootprint = cp.halfRegs ? ((cp.halfRegs + 3u) / 4u) : 0u;
+    const uint32_t fullRegFootprint = cp.fullRegs ? ((cp.fullRegs + 3u) / 4u) : 0u;
+    const uint32_t regInvalid = (63u << 2);
+
+    w.pkt4(REG_A5XX_SP_SP_CNTL, 1);
+    w.u32(0x00000000u);
+
+    w.pkt4(REG_A5XX_HLSQ_CONTROL_0_REG, 1);
+    w.u32(A5XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(TWO_QUADS) |
+          A5XX_HLSQ_CONTROL_0_REG_CSTHREADSIZE(thrsz) |
+          0x00000880u);
+
+    w.pkt4(REG_A5XX_SP_CS_CTRL_REG0, 1);
+    w.u32(A5XX_SP_CS_CTRL_REG0_THREADSIZE(thrsz) |
+          A5XX_SP_CS_CTRL_REG0_HALFREGFOOTPRINT(halfRegFootprint) |
+          A5XX_SP_CS_CTRL_REG0_FULLREGFOOTPRINT(fullRegFootprint) |
+          A5XX_SP_CS_CTRL_REG0_BRANCHSTACK(cp.branchstack) |
+          (instrlen ? A5XX_SP_CS_CTRL_REG0_BUFFER : 0u) |
+          0x2u);
+
+    w.pkt4(REG_A5XX_HLSQ_CS_CONFIG, 1);
+    w.u32(A5XX_HLSQ_CS_CONFIG_CONSTOBJECTOFFSET(0) |
+          A5XX_HLSQ_CS_CONFIG_SHADEROBJOFFSET(0) |
+          A5XX_HLSQ_CS_CONFIG_ENABLED);
+
+    w.pkt4(REG_A5XX_HLSQ_CS_CNTL, 1);
+    w.u32(A5XX_HLSQ_CS_CNTL_INSTRLEN(instrlen) |
+          (cd.hasSsbo ? A5XX_HLSQ_CS_CNTL_SSBO_ENABLE : 0u));
+
+    w.pkt4(REG_A5XX_SP_CS_CONFIG, 1);
+    w.u32(A5XX_SP_CS_CONFIG_CONSTOBJECTOFFSET(0) |
+          A5XX_SP_CS_CONFIG_SHADEROBJOFFSET(0) |
+          A5XX_SP_CS_CONFIG_ENABLED);
+
+    w.pkt4(REG_A5XX_HLSQ_CS_CONSTLEN, 2);
+    w.u32(constlen);
+    w.u32(instrlen);
+
+    w.pkt4(REG_A5XX_SP_CS_OBJ_START, 2);
+    w.u32(static_cast<uint32_t>(shaderVa & 0xffffffffULL));
+    w.u32(static_cast<uint32_t>(shaderVa >> 32));
+
+    w.pkt4(REG_A5XX_HLSQ_UPDATE_CNTL, 1);
+    w.u32(0x1f00000u);
+
+    const uint32_t wgid = (cp.wgidConstid != 0xfcu) ? cp.wgidConstid : regInvalid;
+    const uint32_t lid = (cp.localIdRegid != 0xfcu) ? cp.localIdRegid : regInvalid;
+    w.pkt4(REG_A5XX_HLSQ_CS_CNTL_0, 2);
+    w.u32(A5XX_HLSQ_CS_CNTL_0_WGIDCONSTID(wgid) |
+          A5XX_HLSQ_CS_CNTL_0_UNK0(regInvalid) |
+          A5XX_HLSQ_CS_CNTL_0_UNK1(regInvalid) |
+          A5XX_HLSQ_CS_CNTL_0_LOCALIDREGID(lid));
+    w.u32(0x1u);
+
+    if (instrlen > 0) {
+        w.pkt7(CP_LOAD_STATE4, 3);
+        w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
+              CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+              CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+              CP_LOAD_STATE4_0_NUM_UNIT(instrlen));
+        w.u32(static_cast<uint32_t>(shaderVa & 0xffffffffULL) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER));
+        w.u32(static_cast<uint32_t>(shaderVa >> 32));
+    }
+
+    w.pkt4(REG_A5XX_HLSQ_CS_NDRANGE_0, 7);
+    w.u32(A5XX_HLSQ_CS_NDRANGE_0_KERNELDIM(3) |
+          A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX(cd.lx - 1u) |
+          A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY(cd.ly - 1u) |
+          A5XX_HLSQ_CS_NDRANGE_0_LOCALSIZEZ(cd.lz - 1u));
+    w.u32(A5XX_HLSQ_CS_NDRANGE_1_GLOBALSIZE_X(cd.lx * cd.gx));
+    w.u32(0u);
+    w.u32(A5XX_HLSQ_CS_NDRANGE_3_GLOBALSIZE_Y(cd.ly * cd.gy));
+    w.u32(0u);
+    w.u32(A5XX_HLSQ_CS_NDRANGE_5_GLOBALSIZE_Z(cd.lz * cd.gz));
+    w.u32(0u);
+
+    w.pkt4(REG_A5XX_HLSQ_CS_KERNEL_GROUP_X, 3);
+    w.u32(1u);
+    w.u32(1u);
+    w.u32(1u);
+
+    w.pkt7(0x33u /* CP_EXEC_CS */, 4);
+    w.u32(0x00000000u);
+    w.u32(cd.gx);
+    w.u32(cd.gy);
+    w.u32(cd.gz);
+
+    w.waitForIdle();
+    w.pkt4(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN, 5);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0);
+    w.u32(0x12u);
+    w.waitForIdle();
+}
+
 static void emitPassEndA540(Pm4Writer &w, NmV2Device *dev) {
     w.pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, 1);
     w.u32(0);
@@ -3330,13 +3473,31 @@ int32_t nm_v2_batch_bind_compute_pipeline_ex2(NmV2CommandBatch *batch, uint64_t 
                                               uint32_t pvtmem_total_size,
                                               uint32_t pvtmem_stack_offset,
                                               uint32_t pvtmem_per_wave) {
-    (void)shader_id; (void)shader_gen; (void)shader_kind; (void)shader_flags; (void)shader_offset;
-    (void)constlen_vec4s; (void)full_regs; (void)half_regs; (void)branchstack;
-    (void)instrlen; (void)shared_size_bytes; (void)threadsize_mode; (void)reflect_flags;
-    (void)local_id_regid; (void)wgid_constid; (void)wgsize_constid; (void)wgoffset_constid;
-    (void)pvt_id; (void)pvt_gen; (void)pvt_kind; (void)pvt_flags;
-    (void)pvtmem_size_per_item; (void)pvtmem_total_size; (void)pvtmem_stack_offset; (void)pvtmem_per_wave;
-    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+    if (!batch) return NM_V2_ERR_INVALID_ARG;
+    RecordedComputePipeline cp{};
+    cp.shaderId = shader_id;
+    cp.shaderOffset = shader_offset;
+    cp.constlenVec4s = constlen_vec4s;
+    cp.fullRegs = full_regs;
+    cp.halfRegs = half_regs;
+    cp.branchstack = branchstack;
+    cp.instrlen = instrlen;
+    cp.sharedSizeBytes = shared_size_bytes;
+    cp.threadsizeMode = threadsize_mode;
+    cp.reflectFlags = reflect_flags;
+    cp.localIdRegid = local_id_regid;
+    cp.wgidConstid = wgid_constid;
+    cp.wgsizeConstid = wgsize_constid;
+    cp.wgoffsetConstid = wgoffset_constid;
+    cp.pvtId = pvt_id;
+    cp.pvtmemPerItem = pvtmem_size_per_item;
+    cp.pvtmemTotal = pvtmem_total_size;
+    BatchOp op{};
+    op.kind = BatchOpKind::BindComputePipeline;
+    op.payloadIndex = static_cast<uint32_t>(batch->computePipelines.size());
+    batch->computePipelines.push_back(cp);
+    batch->ops.push_back(op);
+    return NM_V2_OK;
 }
 
 int32_t nm_v2_batch_bind_compute_pipeline_ex(NmV2CommandBatch *batch, uint64_t shader_id,
@@ -3459,15 +3620,27 @@ int32_t nm_v2_batch_dispatch_compute_ex(NmV2CommandBatch *batch, uint32_t gx, ui
                                         uint32_t bound_count,
                                         const uint8_t *push_consts,
                                         uint32_t push_const_bytes) {
-    (void)gx; (void)gy; (void)gz; (void)lx; (void)ly; (void)lz;
     (void)bound_token_gens; (void)bound_token_kinds; (void)bound_offsets; (void)bound_slots;
-    (void)push_consts; (void)push_const_bytes;
     if (!batch) return NM_V2_ERR_INVALID_ARG;
+    RecordedComputeDispatch cd{};
+    cd.gx = gx; cd.gy = gy; cd.gz = gz;
+    cd.lx = lx; cd.ly = ly; cd.lz = lz;
     if (bound_token_ids && bound_is_write) {
         for (uint32_t i = 0; i < bound_count; ++i) {
-            if (bound_is_write[i] && bound_token_ids[i]) batch->writtenTokens.insert(bound_token_ids[i]);
+            if (bound_is_write[i] && bound_token_ids[i]) {
+                batch->writtenTokens.insert(bound_token_ids[i]);
+                cd.hasSsbo = true;
+            }
         }
     }
+    if (push_consts && push_const_bytes > 0) {
+        cd.pushConsts.assign(push_consts, push_consts + push_const_bytes);
+    }
+    BatchOp op{};
+    op.kind = BatchOpKind::DispatchCompute;
+    op.payloadIndex = static_cast<uint32_t>(batch->computeDispatches.size());
+    batch->computeDispatches.push_back(std::move(cd));
+    batch->ops.push_back(op);
     batch->computeOps++;
     return NM_V2_OK;
 }
@@ -4128,7 +4301,15 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t lastRtW = 0, lastRtH = 0;
     uint64_t lastRtTokenId = 0;
 
-    if (!dev->hwLost && dev->conn && dev->ibBo.cpuPtr && batch->drawOps > 0) {
+    uint32_t emittedCompute = 0;
+    bool hasComputePipeline = false;
+    RecordedComputePipeline curCompute{};
+    static const bool sA540ComputeEnabled = []() {
+        const char *e = std::getenv("NM_A540_COMPUTE");
+        return !e || e[0] != '0';
+    }();
+    if (!dev->hwLost && dev->conn && dev->ibBo.cpuPtr &&
+        (batch->drawOps > 0 || (sA540ComputeEnabled && batch->computeOps > 0))) {
         Pm4Writer w(dev->ibBo.cpuPtr, kIbBoBytes);
         bool restored = false;
         bool inValidPass = false;
@@ -4621,6 +4802,27 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     }
                     break;
                 }
+                case BatchOpKind::BindComputePipeline:
+                    if (op.payloadIndex < batch->computePipelines.size()) {
+                        curCompute = batch->computePipelines[op.payloadIndex];
+                        hasComputePipeline = true;
+                    }
+                    break;
+                case BatchOpKind::DispatchCompute:
+                    if (sA540ComputeEnabled && hasComputePipeline &&
+                        op.payloadIndex < batch->computeDispatches.size()) {
+                        if (inValidPass) {
+                            emitPassEndA540(w, dev);
+                            inValidPass = false;
+                        }
+                        if (!restored) {
+                            emitRestoreA540(w);
+                            restored = true;
+                        }
+                        emitComputeDispatchA540(w, dev, curCompute, batch->computeDispatches[op.payloadIndex]);
+                        emittedCompute++;
+                    }
+                    break;
                 default:
                     break;
             }
@@ -4628,7 +4830,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
         if (inValidPass) {
             emitPassEndA540(w, dev);
         }
-        if (emitted3dDraws > 0 && !w.overflow && w.pos > 0) {
+        if ((emitted3dDraws > 0 || emittedCompute > 0) && !w.overflow && w.pos > 0) {
             emittedIbWords = w.pos;
             diagVsCl = curPipeline.desc.vs_constlen_vec4s;
             diagFsCl = curPipeline.desc.fs_constlen_vec4s;
@@ -5080,13 +5282,30 @@ uint32_t nm_v2_batch_import_roots(NmV2Device *dev, const NmV2CommandBatch *batch
 
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) {
     if (!dst || !src) return NM_V2_ERR_INVALID_ARG;
-    dst->ops.insert(dst->ops.end(), src->ops.begin(), src->ops.end());
+    const uint32_t cpBase = static_cast<uint32_t>(dst->computePipelines.size());
+    const uint32_t cdBase = static_cast<uint32_t>(dst->computeDispatches.size());
+    dst->computePipelines.insert(dst->computePipelines.end(),
+                                 src->computePipelines.begin(), src->computePipelines.end());
+    dst->computeDispatches.insert(dst->computeDispatches.end(),
+                                  src->computeDispatches.begin(), src->computeDispatches.end());
+    dst->ops.reserve(dst->ops.size() + src->ops.size());
+    for (const auto &op : src->ops) {
+        BatchOp shifted = op;
+        if (shifted.kind == BatchOpKind::BindComputePipeline) {
+            shifted.payloadIndex += cpBase;
+        } else if (shifted.kind == BatchOpKind::DispatchCompute) {
+            shifted.payloadIndex += cdBase;
+        }
+        dst->ops.push_back(shifted);
+    }
     dst->writtenTokens.insert(src->writtenTokens.begin(), src->writtenTokens.end());
     dst->blitOps += src->blitOps;
     dst->renderPasses += src->renderPasses;
     dst->drawOps += src->drawOps;
     dst->computeOps += src->computeOps;
     src->ops.clear();
+    src->computePipelines.clear();
+    src->computeDispatches.clear();
     src->writtenTokens.clear();
     src->blitOps = src->renderPasses = src->drawOps = src->computeOps = 0;
     return NM_V2_OK;
