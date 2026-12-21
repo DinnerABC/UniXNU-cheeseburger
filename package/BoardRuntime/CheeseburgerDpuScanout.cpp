@@ -222,6 +222,7 @@ extern "C" bool cheeseburger_dpu_smmu_is_persistent(void) {
 
 extern "C" void cheeseburger_dpu_smmu_disable_persistent(void) {
  gPersActive = false;
+ for (unsigned s = 0; s < kPersSlots; ++s) gPersCache[s].valid = false;
 }
 
 extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {

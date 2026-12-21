@@ -121,7 +121,12 @@ static bool commit(uint32_t addr,uint32_t stride){
  }
  uint32_t b=0x2000+0x200u*unsigned(ctl);
  wr(pipeOff+0x14,addr);wr(pipeOff+0x24,stride);wr(b+0x18,mask);
- if(!autoRef) wr(b+0x1c,1);
+ if(autoRef){
+  // PP0_AUTOREFRESH latches pipe/LM updates automatically on the next frame boundary;
+  // avoid stalling the compositor thread for up to a full 16.6 ms VSync period.
+  return true;
+ }
+ wr(b+0x1c,1);
  for(unsigned i=0;i<200;++i){if(rd(pipeOff+0xa4)==addr)return true;IODelay(250);}
  restore(gopAddr,gopStride);return false;
 }

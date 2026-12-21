@@ -1114,29 +1114,14 @@ struct NmV2Device {
             if (it != resources.end() && it->second.info.cpu_ptr && it->second.info.size_bytes >= 16ULL) {
                 const auto *words = static_cast<const uint32_t *>(it->second.info.cpu_ptr);
                 const size_t nWords = static_cast<size_t>(it->second.info.size_bytes / 4ULL);
-                uint32_t nz = 0, rgbNz = 0, firstNzIdx = 0xffffffffu, firstNzVal = 0;
-                for (size_t i = 0; i < nWords; ++i) {
-                    const uint32_t px = words[i];
-                    if (px != 0u) {
-                        if (nz == 0u) {
-                            firstNzIdx = static_cast<uint32_t>(i);
-                            firstNzVal = px;
-                        }
-                        nz++;
-                    }
-                    if ((px & 0x00ffffffu) != 0u) rgbNz++;
-                }
                 const uint32_t p0 = words[0];
                 const uint32_t pm = words[nWords / 2];
                 uint32_t evVal = 0;
                 if (eventBo.cpuPtr) {
-                    sys_dcache_flush(eventBo.cpuPtr, 64);
                     evVal = *static_cast<const uint32_t *>(eventBo.cpuPtr);
                 }
-                sendTelemetry(5, "NMV2 PX f=%llu ev=%u nz=%u rgb=%u",
-                              static_cast<unsigned long long>(fence), evVal, nz, rgbNz);
-                sendTelemetry(5, "NMV2 PX2 p0=%08x pm=%08x i=%u v=%08x",
-                              p0, pm, firstNzIdx, firstNzVal);
+                sendTelemetry(5, "NMV2 PX f=%llu ev=%u p0=%08x pm=%08x",
+                              static_cast<unsigned long long>(fence), evVal, p0, pm);
                 pxSampleCount++;
             }
             last3dTargetTokenId = 0;
