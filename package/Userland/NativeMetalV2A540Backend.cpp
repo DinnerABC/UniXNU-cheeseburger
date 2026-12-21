@@ -5303,8 +5303,32 @@ uint32_t nm_v2_batch_import_roots(NmV2Device *dev, const NmV2CommandBatch *batch
 
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) {
     if (!dst || !src) return NM_V2_ERR_INVALID_ARG;
+    const uint32_t rpBase = static_cast<uint32_t>(dst->renderPassDescs.size());
+    const uint32_t plBase = static_cast<uint32_t>(dst->pipelines.size());
+    const uint32_t vpBase = static_cast<uint32_t>(dst->viewports.size());
+    const uint32_t viBase = static_cast<uint32_t>(dst->vertexInputs.size());
+    const uint32_t dsBase = static_cast<uint32_t>(dst->depthStencils.size());
+    const uint32_t gcBase = static_cast<uint32_t>(dst->graphicsConsts.size());
+    const uint32_t suBase = static_cast<uint32_t>(dst->shaderUbos.size());
+    const uint32_t blBase = static_cast<uint32_t>(dst->bindlessBinds.size());
     const uint32_t cpBase = static_cast<uint32_t>(dst->computePipelines.size());
     const uint32_t cdBase = static_cast<uint32_t>(dst->computeDispatches.size());
+    dst->renderPassDescs.insert(dst->renderPassDescs.end(),
+                                src->renderPassDescs.begin(), src->renderPassDescs.end());
+    dst->pipelines.insert(dst->pipelines.end(),
+                          src->pipelines.begin(), src->pipelines.end());
+    dst->viewports.insert(dst->viewports.end(),
+                          src->viewports.begin(), src->viewports.end());
+    dst->vertexInputs.insert(dst->vertexInputs.end(),
+                             src->vertexInputs.begin(), src->vertexInputs.end());
+    dst->depthStencils.insert(dst->depthStencils.end(),
+                              src->depthStencils.begin(), src->depthStencils.end());
+    dst->graphicsConsts.insert(dst->graphicsConsts.end(),
+                               src->graphicsConsts.begin(), src->graphicsConsts.end());
+    dst->shaderUbos.insert(dst->shaderUbos.end(),
+                           src->shaderUbos.begin(), src->shaderUbos.end());
+    dst->bindlessBinds.insert(dst->bindlessBinds.end(),
+                              src->bindlessBinds.begin(), src->bindlessBinds.end());
     dst->computePipelines.insert(dst->computePipelines.end(),
                                  src->computePipelines.begin(), src->computePipelines.end());
     dst->computeDispatches.insert(dst->computeDispatches.end(),
@@ -5312,10 +5336,18 @@ int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) {
     dst->ops.reserve(dst->ops.size() + src->ops.size());
     for (const auto &op : src->ops) {
         BatchOp shifted = op;
-        if (shifted.kind == BatchOpKind::BindComputePipeline) {
-            shifted.payloadIndex += cpBase;
-        } else if (shifted.kind == BatchOpKind::DispatchCompute) {
-            shifted.payloadIndex += cdBase;
+        switch (shifted.kind) {
+            case BatchOpKind::BeginRenderPass: shifted.payloadIndex += rpBase; break;
+            case BatchOpKind::BindRenderPipeline: shifted.payloadIndex += plBase; break;
+            case BatchOpKind::SetViewportScissor: shifted.payloadIndex += vpBase; break;
+            case BatchOpKind::SetVertexBuffers: shifted.payloadIndex += viBase; break;
+            case BatchOpKind::SetDepthStencil: shifted.payloadIndex += dsBase; break;
+            case BatchOpKind::SetGraphicsConstants: shifted.payloadIndex += gcBase; break;
+            case BatchOpKind::SetShaderUbo: shifted.payloadIndex += suBase; break;
+            case BatchOpKind::SetGraphicsBindless: shifted.payloadIndex += blBase; break;
+            case BatchOpKind::BindComputePipeline: shifted.payloadIndex += cpBase; break;
+            case BatchOpKind::DispatchCompute: shifted.payloadIndex += cdBase; break;
+            default: break;
         }
         dst->ops.push_back(shifted);
     }
@@ -5325,6 +5357,14 @@ int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) {
     dst->drawOps += src->drawOps;
     dst->computeOps += src->computeOps;
     src->ops.clear();
+    src->renderPassDescs.clear();
+    src->pipelines.clear();
+    src->viewports.clear();
+    src->vertexInputs.clear();
+    src->depthStencils.clear();
+    src->graphicsConsts.clear();
+    src->shaderUbos.clear();
+    src->bindlessBinds.clear();
     src->computePipelines.clear();
     src->computeDispatches.clear();
     src->writtenTokens.clear();

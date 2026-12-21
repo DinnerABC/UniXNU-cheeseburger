@@ -193,7 +193,6 @@ private:
     id<MTLDevice> device_;
     ScanoutBuf scanout_;
     id<MTLCommandQueue> queue_ = nil;
-    id<MTLBuffer> target_ = nil;
     bool ready_ = false;
     Source sources_[kSources] = {};
     uint64_t uses_ = 0;
