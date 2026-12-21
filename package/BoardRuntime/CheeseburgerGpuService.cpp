@@ -96,7 +96,7 @@ void pmap_set_cache_attributes(ppnum_t,unsigned int);
 
 namespace {
 enum : uint32_t {OpenType=0x4147, TelemetryOpenType=0x4148, BoTokenBase=0x100, MaxBo=64, AbiInputBits=36, AbiOutputBits=36,
-    MaxClients=4, NativeAdrenoHandoffBase=0x7000, NativeAdrenoHandoffLast=0x7003, NativeAdrenoScanoutType=0x5343};
+    MaxClients=8, NativeAdrenoHandoffBase=0x7000, NativeAdrenoHandoffLast=0x7003, NativeAdrenoScanoutType=0x5343};
 IOService *gService=nullptr;
 IOLock *gGateLock=nullptr;
 IOLock *gMapLock=nullptr;
@@ -125,9 +125,9 @@ static void releaseClientSlot(int slot,uint64_t gen) {
     }
 }
 static void slotWindow(int slot,uint64_t base,uint64_t total,uint64_t *outStart,uint64_t *outBytes) {
-    // Slot 0 (backboardd) gets half the aperture (96 MiB in 192 MiB total);
-    // Slots 1..3 split the upper half equally (32 MiB each), strictly non-overlapping.
-    const uint64_t primaryBytes=(total/2)&~0x1fffffull;
+    // Slot 0 (backboardd) gets 52 MiB in 192 MiB total;
+    // Slots 1..7 split the upper 140 MiB equally (20 MiB each), strictly non-overlapping.
+    const uint64_t primaryBytes=(total>=192ull*1024*1024)?(52ull*1024*1024):((total/2)&~0x1fffffull);
     const uint64_t subBytes=((total-primaryBytes)/(MaxClients-1))&~0x1fffffull;
     if(slot<=0){
         *outStart=base;*outBytes=primaryBytes;
