@@ -1386,7 +1386,9 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
             if(m.text[1]!='E'||!dest[0]){memset(dest,0,64);memcpy(dest,m.text,n);}
         }
         static unsigned metaLogged=0;
-        if(metaLogged++<24)IOLog("CB GPU meta[%llu]: %s\n",(unsigned long long)m.handle,native_adreno_service_text);
+        static unsigned metaCritLogged=0;
+        const bool isCrit=(n>=9&&(!memcmp(m.text,"NMV2 IR3",8)||!memcmp(m.text,"NMV2 UNK",8)||!memcmp(m.text,"NMV2 OPEN",9)||!memcmp(m.text,"NMV2 ERR",8)));
+        if(isCrit?(metaCritLogged++<512):(metaLogged++<256))IOLog("CB GPU meta[%llu]: %s\n",(unsigned long long)m.handle,native_adreno_service_text);
         native_adreno_service_stats[14]=n;
         status=kIOReturnSuccess;
         break;}

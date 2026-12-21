@@ -131,12 +131,12 @@ static UInt32 be32(const UInt8 *p){return UInt32(p[0])<<24|UInt32(p[1])<<16|UInt
 static void put32(UInt8 *p,UInt32 x){for(int i=3;i>=0;i--){p[i]=x&255;x>>=8;}}
 static void put64(UInt8 *p,UInt64 x){put32(p,x>>32);put32(p+4,x);}
 struct P8Port {
- uintptr_t hc; UInt8 *mem; unsigned ticks=0;
+ uintptr_t hc; UInt8 *mem; unsigned spins=0; unsigned ticks=0;
  UInt32 doorbell(){asm volatile("dmb oshld":::"memory");return *(volatile UInt32*)(hc+0x58);}
  UInt32 interrupt(){return *(volatile UInt32*)(hc+0x20);}
  UInt32 completedOcs(){asm volatile("dc ivac,%0\n dsb sy"::"r"(mem):"memory");return *(volatile UInt32*)(mem+8)&255;}
  bool expired(){return ticks>=100000;}
- void delay(){IODelay(2);ticks++;} // fixed 200 ms upper bound; no scheduler dependence
+ void delay(){if(spins<4000){spins++;asm volatile("yield":::"memory");return;}IODelay(2);ticks++;} // spin for normal ~100us completion, then 200ms bounded IODelay fallback
 };
 extern "C" {
 volatile uint64_t native_ufs_direct_reads = 0;
