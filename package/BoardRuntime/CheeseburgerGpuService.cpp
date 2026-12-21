@@ -187,6 +187,7 @@ struct Quarantined {
     BoSpan spans[64]={};
     unsigned spanCount=0;
     bool mapped=false,imported=false,completeFailed=false,cacheBlocked=false;
+    uint32_t prepareDir=kIODirectionInOut;
 };
 Quarantined gQuarantine[MaxBo];
 unsigned gQuarantineCount=0;
@@ -263,7 +264,7 @@ void retireQuarantinedLocked() {
         if(!done){retainIova(q.iova,q.bytes);++i;continue;}
         q.mapped=false;
         if(!CheeseburgerGpu::completeImportedBuffer(q.imported,q.completeFailed,[&](){
-            return q.desc?int(q.desc->complete(kIODirectionInOut)):int(kIOReturnBadArgument);
+            return q.desc?int(q.desc->complete(IODirection(q.prepareDir))):int(kIOReturnBadArgument);
         })){
             native_adreno_import_stats[2]=native_adreno_import_stats[2]+1;
             ++i;continue;
@@ -329,6 +330,7 @@ class AGXDeviceUserClient : public IOUserClient {
         // An imported BO wraps the caller's own pages; a BO may therefore be
         // several physically contiguous runs that are mapped one by one.
         bool imported=false,completeFailed=false,publishedOnce=false;
+        uint32_t prepareDir=kIODirectionInOut;
         CheeseburgerGpu::ImportedCacheState cache{};
         BoSpan spans[64]={};
         unsigned spanCount=0;
@@ -578,6 +580,7 @@ void AGXDeviceUserClient::quarantine(Bo &bo) {
         q=Quarantined();
         q.serial=bo.serial;q.iova=bo.iova;q.bytes=bo.bytes;q.physical=bo.physical;
         q.buf=bo.buf;q.desc=bo.desc;q.mapped=bo.mapped;q.imported=bo.imported;q.completeFailed=bo.completeFailed;
+        q.prepareDir=bo.prepareDir;
         q.cacheBlocked=bo.cache.pending||bo.cache.failed;
         q.spanCount=bo.spanCount;
         for(unsigned i=0;i<bo.spanCount;++i)q.spans[i]=bo.spans[i];
@@ -633,7 +636,7 @@ bool AGXDeviceUserClient::freeBo(Bo &bo) {
     // An imported BO unwires the caller's pages; their cache mode is the
     // caller's and must not be touched here.
     if(!CheeseburgerGpu::completeImportedBuffer(bo.imported,bo.completeFailed,[&](){
-        return bo.desc?int(bo.desc->complete(kIODirectionInOut)):int(kIOReturnBadArgument);
+        return bo.desc?int(bo.desc->complete(IODirection(bo.prepareDir))):int(kIOReturnBadArgument);
     })){
         native_adreno_import_stats[2]=native_adreno_import_stats[2]+1;
         return false;
@@ -944,7 +947,13 @@ IOReturn AGXDeviceUserClient::boImport(const NativeAdrenoAbiBoImport &a,NativeAd
     const bool persistent=d!=nullptr;
     if(!d)d=IOMemoryDescriptor::withAddressRange(a.address,(IOByteCount)a.bytes,options,task_);
     if(!d)return kIOReturnNoMemory;
-    const IOReturn prepared=d->prepare(kIODirectionInOut);
+    IODirection prepareDir=kIODirectionInOut;
+    IOReturn prepared=d->prepare(prepareDir);
+    if(prepared==KERN_PROTECTION_FAILURE){
+        // Allow GPU read-only import of read-only userland pages (backboardd sel=16 rc=2).
+        prepareDir=kIODirectionOut;
+        prepared=d->prepare(prepareDir);
+    }
     if(prepared!=kIOReturnSuccess){d->release();return prepared;}
     bool valid=d->getLength()==a.bytes;
     uint64_t first=0;
@@ -964,6 +973,7 @@ IOReturn AGXDeviceUserClient::boImport(const NativeAdrenoAbiBoImport &a,NativeAd
     bo.physical=first;
     bo.desc=d;
     bo.imported=true;
+    bo.prepareDir=uint32_t(prepareDir);
     bo.token=BoTokenBase+index;
     if(gRetireLock){IOLockLock(gRetireLock);bo.serial=++gSerialCounter;IOLockUnlock(gRetireLock);}
     allocBytes_+=bo.bytes;
