@@ -3486,6 +3486,9 @@ int32_t nm_v2_batch_bind_compute_pipeline_ex2(NmV2CommandBatch *batch, uint64_t 
                                               uint32_t pvtmem_total_size,
                                               uint32_t pvtmem_stack_offset,
                                               uint32_t pvtmem_per_wave) {
+    (void)shader_gen; (void)shader_kind; (void)shader_flags;
+    (void)pvt_gen; (void)pvt_kind; (void)pvt_flags;
+    (void)pvtmem_stack_offset; (void)pvtmem_per_wave;
     if (!batch) return NM_V2_ERR_INVALID_ARG;
     RecordedComputePipeline cp{};
     cp.shaderId = shader_id;
@@ -4280,9 +4283,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     uint32_t diagBadUbo = 0;
     uint32_t diagBadSsbo = 0;
     uint64_t diagFirstBadVa = 0ULL;
-    uint32_t diagVsCl = 0, diagFsCl = 0;
-    uint32_t diagVsUboOff = 0xffffu, diagFsUboOff = 0xffffu;
-    uint32_t diagAttrCnt = 0, diagBlend = 0, diagWmask = 0;
     uint32_t diagFirstGcCnt = 0;
     uint32_t diagFirstGcTag[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t diagFirstVsConst0 = 0;
@@ -4853,13 +4853,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
         }
         if ((emitted3dDraws > 0 || emittedCompute > 0) && !w.overflow && w.pos > 0) {
             emittedIbWords = w.pos;
-            diagVsCl = curPipeline.desc.vs_constlen_vec4s;
-            diagFsCl = curPipeline.desc.fs_constlen_vec4s;
-            diagVsUboOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved0 : 0xffffu;
-            diagFsUboOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved1 : 0xffffu;
-            diagAttrCnt = curVertex.attrCount;
-            diagWmask = curPipeline.desc.color_write_mask & 0xfu;
-            diagBlend = curPipeline.desc.blend_enable != 0 ? 1u : 0u;
         }
     }
 
