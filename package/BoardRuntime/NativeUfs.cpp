@@ -72,7 +72,13 @@ class NativeUfs : public IOService {
  bool logOpened=false,logFault=false,logCommandActive=false;
  bool storeOpened=false,storeFault=false,storeCommandActive=false;
  UInt64 storeFirst=0; UInt64 storeBlocks=0;
- bool poisoned=false,installed=false,dma64=false; unsigned readProofs=0;
+ static constexpr unsigned kSlots = 8;
+ IOBufferMemoryDescriptor *slotDma[kSlots]={};
+ UInt8 *slotUcd[kSlots]={};
+ UInt64 slotUcdPhys[kSlots]={};
+ uint32_t slotMask=1u,slotBusy=0;
+ volatile bool poisoned=false;
+ bool installed=false,dma64=false; unsigned readProofs=0;
  UInt32 oldLo=0,oldHi=0,oldRun=0,oldIE=0;
  struct UfsPrd { UInt64 addr; UInt32 bytes; };
  static constexpr unsigned kMaxPrds = 128;
@@ -104,7 +110,14 @@ class NativeUfs : public IOService {
   for(unsigned i=0;i<us/10;i++){if((rd(o)&mask)==expected)return true;IODelay(10);}return false;
  }
  bool command(UInt8 lun,const UInt8 cdb[16],unsigned bytes,void *dst,unsigned *received=nullptr);
- bool nop(); bool submit(unsigned direction,unsigned bytes,const UfsPrd *prd=nullptr,unsigned prds=0,const void *directBuf=nullptr);
+ bool submit(unsigned direction,unsigned bytes,const UfsPrd *prd=nullptr,unsigned prds=0,const void *directBuf=nullptr);
+ bool submitSlot(unsigned slot,unsigned direction,unsigned bytes,const UfsPrd *prd,unsigned prds,const void *directBuf);
+ unsigned acquireSlot(bool requireSlot0);
+ void releaseSlot(unsigned slot);
+ UInt8 *slotUcdPtr(unsigned slot) const { return slot ? slotUcd[slot] : (mem + kUcdOffset); }
+ UInt64 slotUcdPa(unsigned slot) const { return slot ? slotUcdPhys[slot] : (phys + kUcdOffset); }
+ UInt8 *slotUtrdPtr(unsigned slot) const { return mem + 32u * (2u * slot); }
+ bool nop();
 public:
  unsigned logGptCheck();
  bool logOpen(const char **);
@@ -131,10 +144,10 @@ static UInt32 be32(const UInt8 *p){return UInt32(p[0])<<24|UInt32(p[1])<<16|UInt
 static void put32(UInt8 *p,UInt32 x){for(int i=3;i>=0;i--){p[i]=x&255;x>>=8;}}
 static void put64(UInt8 *p,UInt64 x){put32(p,x>>32);put32(p+4,x);}
 struct P8Port {
- uintptr_t hc; UInt8 *mem; unsigned spins=0; unsigned ticks=0;
- UInt32 doorbell(){asm volatile("dmb oshld":::"memory");return *(volatile UInt32*)(hc+0x58);}
+ uintptr_t hc; UInt8 *utrd; UInt32 bit; unsigned spins=0; unsigned ticks=0;
+ UInt32 doorbell(){asm volatile("dmb oshld":::"memory");return (*(volatile UInt32*)(hc+0x58) & bit) ? 1U : 0U;}
  UInt32 interrupt(){return *(volatile UInt32*)(hc+0x20);}
- UInt32 completedOcs(){asm volatile("dc ivac,%0\n dsb sy"::"r"(mem):"memory");return *(volatile UInt32*)(mem+8)&255;}
+ UInt32 completedOcs(){asm volatile("dc ivac,%0\n dsb sy"::"r"(utrd):"memory");return *(volatile UInt32*)(utrd+8)&255;}
  bool expired(){return ticks>=100000;}
  void delay(){if(spins<4000){spins++;asm volatile("yield":::"memory");return;}IODelay(2);ticks++;} // spin for normal ~100us completion, then 200ms bounded IODelay fallback
 };
@@ -142,24 +155,58 @@ extern "C" {
 volatile uint64_t native_ufs_direct_reads = 0;
 volatile uint64_t native_ufs_staged_reads = 0;
 }
+unsigned NativeUfs::acquireSlot(bool requireSlot0) {
+ IOLockLock(lock);
+ for (;;) {
+  if (requireSlot0) {
+   if (!(slotBusy & 1u)) { slotBusy |= 1u; IOLockUnlock(lock); return 0; }
+  } else {
+   // Prefer slots 1..7 for zero-copy reads so slot 0 remains available for writes/syncs/staging.
+   for (unsigned s = 1; s < kSlots; ++s) {
+    if ((slotMask & (1u << s)) && !(slotBusy & (1u << s))) {
+     slotBusy |= (1u << s);
+     IOLockUnlock(lock);
+     return s;
+    }
+   }
+   if (!(slotBusy & 1u)) { slotBusy |= 1u; IOLockUnlock(lock); return 0; }
+  }
+  IOLockSleep(lock, &slotBusy, THREAD_UNINT);
+ }
+}
+void NativeUfs::releaseSlot(unsigned slot) {
+ IOLockLock(lock);
+ slotBusy &= ~(1u << slot);
+ IOLockWakeup(lock, &slotBusy, false);
+ IOLockUnlock(lock);
+}
 bool NativeUfs::submit(unsigned direction,unsigned bytes,const UfsPrd *prd,unsigned prds,const void *directBuf) {
- if(poisoned||rd(0x58)||rd(0x20)&kUfsFatalStatus)return false;
+ return submitSlot(0,direction,bytes,prd,prds,directBuf);
+}
+bool NativeUfs::submitSlot(unsigned slot,unsigned direction,unsigned bytes,const UfsPrd *prd,unsigned prds,const void *directBuf) {
+ if (slot >= kSlots || !(slotMask & (1u << slot))) return false;
+ if (slot != 0 && (!prds || !directBuf || direction != 2)) return false;
+ const UInt32 entry = 2u * slot;
+ const UInt32 bit = 1u << entry;
+ if(poisoned||(rd(0x58)&bit)||(rd(0x20)&kUfsFatalStatus))return false;
  if(prds>kMaxPrds||(prds&&(!prd||!directBuf)))return false;
- UInt8 *q=mem+kUcdOffset;
+ UInt8 *q=slotUcdPtr(slot);
+ UInt64 qPa=slotUcdPa(slot);
+ UInt8 *utrd=slotUtrdPtr(slot);
  if(q[0]==1) {
   bool read=p8ReadCommand(q[16],direction,bytes);
-  bool logWrite=logCommandActive&&logOpened&&!logFault&&q[1]==0x20&&q[16]==0x2a&&cbLogCommand(q+16,q[2],direction,bytes);
-  bool logSync=logCommandActive&&logOpened&&!logFault&&q[1]==0&&q[16]==0x35&&cbLogCommand(q+16,q[2],direction,bytes);
+  bool logWrite=slot==0&&logCommandActive&&logOpened&&!logFault&&q[1]==0x20&&q[16]==0x2a&&cbLogCommand(q+16,q[2],direction,bytes);
+  bool logSync=slot==0&&logCommandActive&&logOpened&&!logFault&&q[1]==0&&q[16]==0x35&&cbLogCommand(q+16,q[2],direction,bytes);
   // The Data store is the second bounded write window: same command shape, checked against its own range.
-  bool storeWrite=storeCommandActive&&storeOpened&&!storeFault&&q[1]==0x20&&q[16]==0x2a&&q[2]==0&&
+  bool storeWrite=slot==0&&storeCommandActive&&storeOpened&&!storeFault&&q[1]==0x20&&q[16]==0x2a&&q[2]==0&&
    storeInWindow((uint64_t(q[18])<<24)|(uint64_t(q[19])<<16)|(uint64_t(q[20])<<8)|q[21],(uint32_t(q[23])<<8)|q[24]);
-  bool storeSync=storeCommandActive&&storeOpened&&!storeFault&&q[1]==0&&q[16]==0x35;
+  bool storeSync=slot==0&&storeCommandActive&&storeOpened&&!storeFault&&q[1]==0&&q[16]==0x35;
   if(!read&&!logWrite&&!logSync&&!storeWrite&&!storeSync)return false;
  }
- else if(q[0]!=0||bytes||direction)return false; // only NOP OUT otherwise
+ else if(slot!=0||q[0]!=0||bytes||direction)return false; // only NOP OUT on slot 0 otherwise
  const unsigned entries=bytes?(prds?prds:1U):0U;
- UInt32 *d=(UInt32*)mem;bzero(d,32);d[0]=0x10000000U|(direction<<25);d[2]=15;
- d[4]=(UInt32)(phys+kUcdOffset);d[5]=(phys+kUcdOffset)>>32;
+ UInt32 *d=(UInt32*)utrd;bzero(d,32);d[0]=0x10000000U|(direction<<25);d[2]=15;
+ d[4]=(UInt32)qPa;d[5]=qPa>>32;
  d[6]=(512U>>2)|((kRspOffset>>2)<<16);d[7]=entries|((kPrdtOffset>>2)<<16);
  if(bytes){
   UInt32 *p=(UInt32*)(q+kPrdtOffset);
@@ -171,16 +218,20 @@ bool NativeUfs::submit(unsigned direction,unsigned bytes,const UfsPrd *prd,unsig
    p[0]=(UInt32)(phys+kDataOffset);p[1]=(phys+kDataOffset)>>32;p[2]=0;p[3]=bytes-1;
   }
  }
- const unsigned dmaSpan=(prds||!bytes)?kDataOffset:(kDataOffset+bytes);
- clean(mem,dmaSpan);
- if(prds&&bytes)clean(directBuf,bytes);
- wr(0x20,1);wr(0x58,1);
- P8Port port{hc,mem};UfsTransferPoll state;
+ // Clean only this slot's 64B UTRD line (entry=2*s guarantees isolation), UCD, and buffer.
+ clean(utrd,64);
+ clean(q,kPrdtOffset+16u*(entries?entries:1u));
+ if(bytes)clean(prds?directBuf:(mem+kDataOffset),bytes);
+ // Writing 0 bits to UTRLDBR is a no-op; never clear IS.UTRCS while other slots may be polling.
+ if(slotMask==1u)wr(0x20,1);
+ wr(0x58,bit);
+ P8Port port{hc,utrd,bit};UfsTransferPoll state;
  auto end=pollUfsTransfer(port,state);
- if(end!=UfsTransferEnd::Completed){poisoned=true;IOLog("P8 UFS quarantined: completion=%u IS=%x DB=%x\n",unsigned(end),state.interruptSeen,state.doorbellSeen);return false;}
- clean(mem,dmaSpan,true);
- if(prds&&bytes&&direction==2)clean(directBuf,bytes,true);
- if(state.ocs){IOLog("P11 UFS OCS error=%x op=%x IS=%x DB=%x\n",state.ocs,q[16],state.interruptSeen,state.doorbellSeen);return false;}
+ if(end!=UfsTransferEnd::Completed){poisoned=true;IOLog("P8 UFS quarantined slot=%u: completion=%u IS=%x DB=%x\n",slot,unsigned(end),state.interruptSeen,state.doorbellSeen);return false;}
+ clean(utrd,64,true);
+ clean(q+kRspOffset,512,true);
+ if(bytes&&direction==2)clean(prds?directBuf:(mem+kDataOffset),bytes,true);
+ if(state.ocs){IOLog("P11 UFS OCS error=%x slot=%u op=%x IS=%x DB=%x\n",state.ocs,slot,q[16],state.interruptSeen,state.doorbellSeen);return false;}
  return true;
 }
 bool NativeUfs::nop(){
@@ -190,7 +241,7 @@ bool NativeUfs::nop(){
 }
 bool NativeUfs::command(UInt8 lun,const UInt8 cdb[16],unsigned bytes,void *dst,unsigned *received){
  if(received)*received=0;
- if(!p8ReadCommand(cdb[0],bytes?2:0,bytes)||poisoned||rd(0x58))return false;
+ if(!p8ReadCommand(cdb[0],bytes?2:0,bytes)||poisoned||(rd(0x58)&1u))return false;
  if(cdb[0]==0x9e&&cdb[1]!=0x10)return false;
  UfsPrd prd[kMaxPrds];
  const unsigned prds=(bytes&&dst)?buildPrds(dst,bytes,prd):0;
@@ -252,6 +303,19 @@ bool NativeUfs::start(IOService *provider){
  // Own queue allocation, never CPU-write firmware's descriptors or SMMU tables.
  wr(0x24,0);wr(0x50,(UInt32)phys);wr(0x54,phys>>32);installed=true;wr(0x60,1);
  if(!wait(0x60,1,1,10000)||!nop()){IOLog("P8 UFS NOP failed; no retry\n");return false;}
+ // Allocate independent 4 KiB UCD pages for slots 1..7 (zero-copy PRD-only, entry=2*s).
+ // Each allocation is a single page so it never risks contiguous allocation failure (R78).
+ slotMask=1u;
+ for(unsigned s=1;s<kSlots;++s){
+  slotDma[s]=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut|kIOMemoryPhysicallyContiguous|kIOMemoryMapperNone,4096,4096);
+  if(!slotDma[s])continue;
+  IOByteCount seg=0;UInt64 pa=slotDma[s]->getPhysicalSegment(0,&seg,kIOMemoryMapperNone);
+  if(!pa||(pa&4095)||seg<4096||(!dma64&&pa+4096>0x100000000ULL)){slotDma[s]->release();slotDma[s]=nullptr;continue;}
+  slotUcd[s]=(UInt8*)slotDma[s]->getBytesNoCopy();slotUcdPhys[s]=pa;
+  bzero(slotUcd[s],4096);clean(slotUcd[s],4096);
+  slotMask|=(1u<<s);
+ }
+ IOLog("CB UFS QD: slots=%u mask=%x (entry=2*s, zero-copy PRD)\n",(unsigned)__builtin_popcount(slotMask),slotMask);
  IOLog("P11 UFS NOP completed; enumerating read-only LUNs\n");
  UInt8 report[256]={},cdb[16]={};unsigned received=0;cdb[0]=0xa0;put32(cdb+6,sizeof(report));
  if(!command(0,cdb,sizeof(report),report,&received)){IOLog("P8 UFS REPORT LUNS failed\n");return false;}
@@ -293,12 +357,12 @@ void NativeUfs::stop(IOService *provider){
 void NativeUfs::free(){
  // A failed start may leave controller-owned memory: retain DMA and maps.
  // There is deliberately no blind cancel, reset, resubmit or disk write.
- if(!installed&&!poisoned){if(dma)dma->release();if(hcMap)hcMap->release();if(gccMap)gccMap->release();}
+ if(!installed&&!poisoned){for(unsigned s=1;s<kSlots;++s){if(slotDma[s])slotDma[s]->release();}if(dma)dma->release();if(hcMap)hcMap->release();if(gccMap)gccMap->release();}
  if(lock)IOLockFree(lock);IOService::free();
 }
 IOReturn NativeUfs::read(UInt8 lun,UInt64 block,UInt64 count,UInt32 size,IOMemoryDescriptor *dst,UInt64 *done){
  *done=0;if(!dst||dst->getDirection()!=kIODirectionIn)return kIOReturnNotWritable;
- IOLockLock(lock);IOReturn status=kIOReturnSuccess;
+ acquireSlot(true);IOReturn status=kIOReturnSuccess;
  while(count){unsigned n=count>kDataMax/size?kDataMax/size:(unsigned)count;UInt8 cdb[16]={};
   if(!p11Read10(cdb,block,n)){status=kIOReturnUnsupported;break;}
   if(!command(lun,cdb,n*size,nullptr)){status=kIOReturnIOError;break;}
@@ -307,7 +371,7 @@ IOReturn NativeUfs::read(UInt8 lun,UInt64 block,UInt64 count,UInt32 size,IOMemor
   if(dst->writeBytes(*done,mem+kDataOffset,bytes)!=bytes){status=kIOReturnIOError;break;}
   *done+=bytes;block+=n;count-=n;
  }
- IOLockUnlock(lock);return status;
+ releaseSlot(0);return status;
 }
 bool NativeUfsLun::configure(NativeUfs *h,UInt8 l,UInt64 end,UInt32 bs){host=h;lun=l;last=end;sector=bs;setProperty("P8Lun",l,32);return true;}
 IOReturn NativeUfsLun::doAsyncReadWrite(IOMemoryDescriptor *buf,UInt64 block,UInt64 count,IOStorageAttributes*,IOStorageCompletion *completion){
@@ -336,7 +400,24 @@ static IOReturn hostRead4k(uint8_t lun,uint64_t lba,uint32_t blocks,void *out){
 IOReturn NativeUfs::readRaw4k(UInt8 lun,UInt64 lba,UInt32 count,void *out){
  if(lun||!primary4k||!out||count>kDataMax/4096||!p8BlockRange(lba,count,primaryLast,4096))return kIOReturnBadArgument;
  UInt8 cdb[16]={};if(!p11Read10(cdb,lba,count))return kIOReturnUnsupported;
- IOLockLock(lock);bool ok=command(0,cdb,count*4096,out);IOLockUnlock(lock);
+ const unsigned bytes=count*4096;
+ UfsPrd prd[kMaxPrds];
+ const unsigned prds=buildPrds(out,bytes,prd);
+ const unsigned slot=acquireSlot(prds==0);
+ bool ok=false;
+ if(!poisoned){
+  UInt8 *q=slotUcdPtr(slot);
+  bzero(q,kPrdtOffset);
+  q[0]=1;q[1]=0x40;q[2]=0;q[3]=static_cast<UInt8>(slot+1);put32(q+12,bytes);memcpy(q+16,cdb,16);
+  __atomic_fetch_add(prds?&native_ufs_direct_reads:&native_ufs_staged_reads,1,__ATOMIC_RELAXED);
+  ok=submitSlot(slot,2,bytes,prds?prd:nullptr,prds,prds?out:nullptr);
+  if(ok){
+   P11UfsResponse response;
+   ok=p11UfsResponse(q+kRspOffset,512,0,cdb[0],bytes,response)&&response.transferred==bytes;
+   if(ok&&!prds)memcpy(out,mem+kDataOffset,bytes);
+  }
+ }
+ releaseSlot(slot);
  return ok?kIOReturnSuccess:kIOReturnIOError;
 }
 // Private storage adapter for the official BootLog writer. No block-device write exposure.
@@ -372,22 +453,22 @@ bool NativeUfs::logOpen(const char **why){
 IOReturn NativeUfs::logWrite(UInt64 lba,UInt32 count,const void *src){
  if(!logOpened||logFault||!src||!cbLogRange(lba,count))return kIOReturnNotWritable;
  if(logGptCheck()){logFault=true;return kIOReturnNotWritable;}
- IOLockLock(lock);bool ok=!poisoned&&!rd(0x58);unsigned bytes=count*4096;
+ acquireSlot(true);bool ok=!poisoned&&!(rd(0x58)&1u);unsigned bytes=count*4096;
  if(ok){
   bzero(mem+kUcdOffset,kDmaBytes-kUcdOffset);UInt8 *q=mem+kUcdOffset;
   q[0]=1;q[1]=0x20;q[2]=0;q[3]=1;put32(q+12,bytes);q[16]=0x2a;put32(q+18,(UInt32)lba);q[23]=count>>8;q[24]=count;
   memcpy(mem+kDataOffset,src,bytes);logCommandActive=true;ok=submit(1,bytes);logCommandActive=false;
   P11UfsResponse response;if(ok)ok=p11UfsResponse(q+kRspOffset,512,0,0x2a,bytes,response);
-  // Readback while the same queue lock is held. Never retry failed writes.
+  // Readback while the same slot 0 reservation is held. Never retry failed writes.
   UInt8 cdb[16]={};if(ok)ok=p11Read10(cdb,lba,count)&&command(0,cdb,bytes,nullptr)&&!memcmp(mem+kDataOffset,src,bytes);
  }
- if(!ok)logFault=true;IOLockUnlock(lock);return ok?kIOReturnSuccess:kIOReturnIOError;
+ if(!ok)logFault=true;releaseSlot(0);return ok?kIOReturnSuccess:kIOReturnIOError;
 }
 IOReturn NativeUfs::logSync(){
  if(!logOpened||logFault)return kIOReturnNotReady;
- IOLockLock(lock);bool ok=!poisoned&&!rd(0x58);
+ acquireSlot(true);bool ok=!poisoned&&!(rd(0x58)&1u);
  if(ok){bzero(mem+kUcdOffset,kDmaBytes-kUcdOffset);UInt8 *q=mem+kUcdOffset;q[0]=1;q[3]=1;q[16]=0x35;logCommandActive=true;ok=submit(0,0);logCommandActive=false;P11UfsResponse response;if(ok)ok=p11UfsResponse(q+kRspOffset,512,0,0x35,0,response);}
- if(!ok)logFault=true;IOLockUnlock(lock);return ok?kIOReturnSuccess:kIOReturnIOError;
+ if(!ok)logFault=true;releaseSlot(0);return ok?kIOReturnSuccess:kIOReturnIOError;
 }
 // ---- Persistent Data store window (sheng-data-persist) ------------------------------------------------
 // Official ShengUfs policy: the consumer (NativeRamBlock's overlay) asks for a window at the end of the
@@ -438,7 +519,7 @@ IOReturn NativeUfs::storeWrite(UInt64 rel,UInt32 count,const void *src){
  if(!storeOpened||storeFault||!src||!count||count>kDataMax/4096)return kIOReturnNotWritable;
  if(rel>=storeBlocks||count>storeBlocks-rel)return kIOReturnBadArgument;
  UInt64 lba=storeFirst+rel;unsigned bytes=count*4096;
- IOLockLock(lock);bool ok=!poisoned&&!rd(0x58);
+ acquireSlot(true);bool ok=!poisoned&&!(rd(0x58)&1u);
  if(ok){
   bzero(mem+kUcdOffset,kDataOffset-kUcdOffset);UInt8 *q=mem+kUcdOffset;
   q[0]=1;q[1]=0x20;q[2]=0;q[3]=1;put32(q+12,bytes);
@@ -446,13 +527,13 @@ IOReturn NativeUfs::storeWrite(UInt64 rel,UInt32 count,const void *src){
   memcpy(mem+kDataOffset,src,bytes);storeCommandActive=true;ok=submit(1,bytes);storeCommandActive=false;
   P11UfsResponse response;if(ok)ok=p11UfsResponse(q+kRspOffset,512,0,0x2a,bytes,response);
  }
- if(!ok)storeFault=true;IOLockUnlock(lock);return ok?kIOReturnSuccess:kIOReturnIOError;
+ if(!ok)storeFault=true;releaseSlot(0);return ok?kIOReturnSuccess:kIOReturnIOError;
 }
 IOReturn NativeUfs::storeSync(){
  if(!storeOpened||storeFault)return kIOReturnNotReady;
- IOLockLock(lock);bool ok=!poisoned&&!rd(0x58);
+ acquireSlot(true);bool ok=!poisoned&&!(rd(0x58)&1u);
  if(ok){bzero(mem+kUcdOffset,kDmaBytes-kUcdOffset);UInt8 *q=mem+kUcdOffset;q[0]=1;q[3]=1;q[16]=0x35;storeCommandActive=true;ok=submit(0,0);storeCommandActive=false;P11UfsResponse response;if(ok)ok=p11UfsResponse(q+kRspOffset,512,0,0x35,0,response);}
- if(!ok)storeFault=true;IOLockUnlock(lock);return ok?kIOReturnSuccess:kIOReturnIOError;
+ if(!ok)storeFault=true;releaseSlot(0);return ok?kIOReturnSuccess:kIOReturnIOError;
 }
 extern "C" unsigned native_ufs_store_mode(void){return dataStoreMode();}
 extern "C" int native_ufs_store_open(uint64_t blocks,uint64_t *first,const char **why){
@@ -463,7 +544,7 @@ extern "C" int native_ufs_store_read(uint64_t rel,uint32_t count,void *dst){retu
 IOReturn NativeUfs::readLun4k(UInt8 lun,UInt64 lba,UInt32 count,void *out){
  if(lun>=8||!lun4k[lun]||!out||!count||poisoned||!p8BlockRange(lba,count,lunLast[lun],4096))return kIOReturnBadArgument;
  UInt8 *dst=static_cast<UInt8*>(out);
- IOLockLock(lock);
+ acquireSlot(true);
  IOReturn status=kIOReturnSuccess;
  while(count){
   UInt32 n=count>(kDataMax/4096)?(kDataMax/4096):count;
@@ -471,7 +552,7 @@ IOReturn NativeUfs::readLun4k(UInt8 lun,UInt64 lba,UInt32 count,void *out){
   if(!command(lun,cdb,n*4096,dst)){status=kIOReturnIOError;break;}
   dst+=UInt64(n)*4096;lba+=n;count-=n;
  }
- IOLockUnlock(lock);return status;
+ releaseSlot(0);return status;
 }
 extern "C" int native_ufs_read_lun_4k(uint8_t lun,uint64_t lba,uint32_t blocks,void *out){
  return (gRootHost&&gRootHost->readLun4k(lun,lba,blocks,out)==kIOReturnSuccess)?1:0;
