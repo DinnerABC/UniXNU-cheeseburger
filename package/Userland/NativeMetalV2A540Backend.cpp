@@ -1098,14 +1098,25 @@ struct NmV2Device {
             lastCompletedFence = std::max(lastCompletedFence, fence);
             return NM_V2_OK;
         }
+        const uint64_t tSubStartNs = nowUptimeNs();
         NativeAdrenoAbiWaitFence req{fence, timeoutNs ? timeoutNs : 5000000000ULL};
         const int rc = callAbiLocked(NativeAdrenoMethodWaitFence, &req, sizeof(req), nullptr, nullptr);
+        const uint64_t tSubWaitNs = nowUptimeNs() - tSubStartNs;
         if (rc != 0) {
             setErrorLocked("NativeAdrenoMethodWaitFence f=%llu rc=%d",
                            static_cast<unsigned long long>(fence), rc);
             if (rc == kIOReturnTimeout) return NM_V2_ERR_TIMEOUT;
             hwLost = true;
             return NM_V2_ERR_BACKEND;
+        }
+        if (telemetry.completed_count < 32u &&
+            (telemetry.completed_count == 0u || telemetry.completed_count == 3u ||
+             telemetry.completed_count == 7u || telemetry.completed_count == 11u ||
+             telemetry.completed_count == 15u || telemetry.completed_count == 23u ||
+             telemetry.completed_count == 31u)) {
+            sendTelemetry(4, "NMV2 TW f=%llu wait=%lluus",
+                          static_cast<unsigned long long>(fence),
+                          static_cast<unsigned long long>(tSubWaitNs / 1000ULL));
         }
         lastCompletedFence = std::max(lastCompletedFence, fence);
         invalidateGpuDirtyResourcesLocked();
@@ -4651,8 +4662,20 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                                static_cast<unsigned long long>(diagFirstBadVa));
         }
         dev->flushAllGpuMappedResourcesLocked();
+        const uint64_t tEncDoneNs = nowUptimeNs();
         if (!dev->submitIbWordsLocked(emittedIbWords, fence)) {
             return NM_V2_ERR_BACKEND;
+        }
+        const uint64_t tSubDoneNs = nowUptimeNs();
+        if (dev->draw3dSubmitCount < 32u &&
+            (dev->draw3dSubmitCount == 0u || dev->draw3dSubmitCount == 3u ||
+             dev->draw3dSubmitCount == 7u || dev->draw3dSubmitCount == 11u ||
+             dev->draw3dSubmitCount == 15u || dev->draw3dSubmitCount == 23u ||
+             dev->draw3dSubmitCount == 31u)) {
+            dev->sendTelemetry(4, "NMV2 TS f=%llu sub=%lluus w=%u d=%u",
+                               static_cast<unsigned long long>(fence),
+                               static_cast<unsigned long long>((tSubDoneNs - tEncDoneNs) / 1000ULL),
+                               emittedIbWords, emitted3dDraws);
         }
         if (lastRtTokenId != 0) {
             dev->last3dTargetTokenId = lastRtTokenId;
