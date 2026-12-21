@@ -1,0 +1,30 @@
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1771,14 +1771,18 @@ sysctl_root(boolean_t from_kernel, struct sysctl_req *req)
+ 
+ #if CONFIG_MACF
+ 	if (!from_kernel) {
+-		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+-		    namestring,
+-		    name,
+-		    namelen,
+-		    req->oldptr,
+-		    req->oldlen,
+-		    req->newptr,
+-		    req->newlen);
++		const bool allow_ro_footprint_dbg =
++		    !req->newptr && req->newlen == 0 &&
++		    namestring && strcmp(namestring, "vm.task_no_footprint_for_debug") == 0;
++		error = allow_ro_footprint_dbg ? 0 :
++		    mac_system_check_sysctlbyname(kauth_cred_get(),
++		        namestring,
++		        name,
++		        namelen,
++		        req->oldptr,
++		        req->oldlen,
++		        req->newptr,
++		        req->newlen);
+ 		if (error) {
+ 			goto dropref;
+ 		}

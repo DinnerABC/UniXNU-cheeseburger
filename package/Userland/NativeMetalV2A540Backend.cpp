@@ -560,6 +560,7 @@ enum class BatchOpKind : uint8_t {
     DrawPrimitives,
     DrawIndexedPrimitives,
     BindComputePipeline,
+    SetComputeBindless,
     DispatchCompute,
     Barrier,
 };
@@ -2382,7 +2383,8 @@ static void emitGraphicsConstA540(Pm4Writer &w, const RecordedGraphicsConst &gc)
 
 static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
                                       const RecordedComputePipeline &cp,
-                                      const RecordedComputeDispatch &cd) {
+                                      const RecordedComputeDispatch &cd,
+                                      const RecordedBindless *csBl) {
     uint64_t shaderVa = 0;
     if (cp.shaderId) {
         auto it = dev->resources.find(cp.shaderId);
@@ -2393,12 +2395,17 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
     if (!shaderVa || !cd.gx || !cd.gy || !cd.gz || !cd.lx || !cd.ly || !cd.lz) return;
 
     /* Resolve bound compute resources strictly against SMMU-mapped IOVAs.
-     * Bail cleanly if any texture or unmapped buffer is referenced so CP_EXEC_CS
-     * can never fault the SMMU or hang the GPU on an unbound 0x0 address. */
+     * Bail cleanly if any unmapped buffer or missing texture pool is referenced
+     * so CP_EXEC_CS can never fault the SMMU or hang the GPU on an unbound 0x0 address. */
     uint64_t ssboVas[32] = {};
     int32_t maxSsbo = -1;
     bool hasSsbo = cd.hasSsbo;
+    bool needsCsTex = false;
     for (const auto &br : cd.bound) {
+        if (br.kind == 2u /* texture */) {
+            needsCsTex = true;
+            continue;
+        }
         if (br.kind != 0u && br.kind != 1u /* buffer */) return;
         if (br.slot >= 32u) return;
         auto it = dev->resources.find(br.tokenId);
@@ -2407,6 +2414,7 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
         if (static_cast<int32_t>(br.slot) > maxSsbo) maxSsbo = static_cast<int32_t>(br.slot);
         if (br.isWrite) hasSsbo = true;
     }
+    if (needsCsTex && (!csBl || !csBl->poolId)) return;
 
     const enum a3xx_threadsize thrsz = cp.threadsizeMode ? FOUR_QUADS : TWO_QUADS;
     const uint32_t instrlen = (cp.instrlen > 32u) ? 0u : cp.instrlen;
@@ -2452,6 +2460,17 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
     w.pkt4(REG_A5XX_SP_CS_OBJ_START, 2);
     w.u32(static_cast<uint32_t>(shaderVa & 0xffffffffULL));
     w.u32(static_cast<uint32_t>(shaderVa >> 32));
+
+    if (cp.pvtId && cp.pvtmemTotal > 0) {
+        auto pit = dev->resources.find(cp.pvtId);
+        if (pit != dev->resources.end() && pit->second.gpuMapped && pit->second.info.gpu_va) {
+            w.pkt4(REG_A5XX_SP_CS_PVT_MEM_PARAM, 4);
+            w.u32(A5XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(cp.pvtmemPerItem) |
+                  A5XX_SP_CS_PVT_MEM_PARAM_HWSTACKOFFSET(cp.pvtmemTotal));
+            w.u64(pit->second.info.gpu_va);
+            w.u32(A5XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(cp.pvtmemTotal));
+        }
+    }
 
     w.pkt4(REG_A5XX_HLSQ_UPDATE_CNTL, 1);
     w.u32(0x1f00000u);
@@ -2509,6 +2528,102 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
         w.u32(0u);
         for (uint32_t i = 0; i < count; ++i) {
             w.u64(ssboVas[i]);
+        }
+    }
+
+    if (csBl && csBl->poolId) {
+        auto bit = dev->resources.find(csBl->poolId);
+        if (bit != dev->resources.end() && bit->second.info.cpu_ptr &&
+            csBl->poolOffset < bit->second.info.size_bytes) {
+            const uint64_t avail = bit->second.info.size_bytes - csBl->poolOffset;
+            const uint64_t sliceBytes = csBl->poolSliceBytes ? std::min<uint64_t>(csBl->poolSliceBytes, avail) : avail;
+            const uint32_t slotCount = static_cast<uint32_t>(std::min<uint64_t>(sliceBytes / 64ULL, 200ULL));
+            const uint32_t *slots = reinterpret_cast<const uint32_t *>(
+                static_cast<const uint8_t *>(bit->second.info.cpu_ptr) + csBl->poolOffset);
+            const uint64_t dummyVa = dev->dummyGpuVaLocked();
+            const uint32_t *texDescs[16] = {};
+            int32_t maxTex = -1;
+            int32_t maxSamp = -1;
+            for (uint32_t t = 0; t < 16u && (NM_A740_SLOT_TEXTURE_BASE + t) < slotCount; ++t) {
+                const uint32_t *d = slots + (NM_A740_SLOT_TEXTURE_BASE + t) * 16u;
+                if (d[15] == kA540DescMagicTex) {
+                    texDescs[t] = d;
+                    maxTex = static_cast<int32_t>(t);
+                }
+            }
+            for (uint32_t s = 0; s < 16u && (NM_A740_SLOT_SAMPLER_BASE + s) < slotCount; ++s) {
+                const uint32_t *d = slots + (NM_A740_SLOT_SAMPLER_BASE + s) * 16u;
+                if (d[15] == kA540DescMagicSamp) maxSamp = std::max(maxSamp, static_cast<int32_t>(s));
+            }
+            for (uint32_t s = 0; s < 16u && (NM_A740_SLOT_INLINE_SAMP_BASE + s) < slotCount; ++s) {
+                const uint32_t *d = slots + (NM_A740_SLOT_INLINE_SAMP_BASE + s) * 16u;
+                if (d[15] == kA540DescMagicSamp) maxSamp = std::max(maxSamp, static_cast<int32_t>(s));
+            }
+            if (dev->eventBo.iova && (maxTex >= 0 || maxSamp >= 0)) {
+                w.pkt4(REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR, 2);
+                w.u64(dev->eventBo.iova + kBorderColorOffset);
+            }
+            if (maxSamp >= 0) {
+                const uint32_t n = static_cast<uint32_t>(maxSamp + 1);
+                w.pkt7(CP_LOAD_STATE4, 3 + 4 * n);
+                w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
+                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                      CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_TEX) |
+                      CP_LOAD_STATE4_0_NUM_UNIT(n));
+                w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER));
+                w.u32(0u);
+                for (uint32_t s = 0; s < n; ++s) {
+                    const uint32_t *d = slots + (NM_A740_SLOT_SAMPLER_BASE + s) * 16u;
+                    if (d[15] != kA540DescMagicSamp && (NM_A740_SLOT_INLINE_SAMP_BASE + s) < slotCount) {
+                        d = slots + (NM_A740_SLOT_INLINE_SAMP_BASE + s) * 16u;
+                    }
+                    if (d[15] == kA540DescMagicSamp) {
+                        w.u32(d[0]); w.u32(d[1]); w.u32(d[2]); w.u32(d[3]);
+                    } else {
+                        w.u32(0u); w.u32(0u); w.u32(0u); w.u32(0u);
+                    }
+                }
+            }
+            if (maxTex >= 0) {
+                const uint32_t n = static_cast<uint32_t>(maxTex + 1);
+                w.pkt7(CP_LOAD_STATE4, 3 + 12 * n);
+                w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
+                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                      CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_TEX) |
+                      CP_LOAD_STATE4_0_NUM_UNIT(n));
+                w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+                w.u32(0u);
+                for (uint32_t t = 0; t < n; ++t) {
+                    const uint32_t *d = texDescs[t];
+                    if (d) {
+                        const uint64_t tva = static_cast<uint64_t>(d[12]) | (static_cast<uint64_t>(d[13]) << 32);
+                        if (dev->isGpuVaLiveLocked(tva)) {
+                            for (int k = 0; k < 12; ++k) w.u32(d[k]);
+                        } else {
+                            w.u32(A5XX_TEX_CONST_0_TILE_MODE(TILE5_LINEAR) |
+                                  A5XX_TEX_CONST_0_FMT(TFMT5_8_8_8_8_UNORM) |
+                                  A5XX_TEX_CONST_0_SWIZ_X(A5XX_TEX_X) |
+                                  A5XX_TEX_CONST_0_SWIZ_Y(A5XX_TEX_Y) |
+                                  A5XX_TEX_CONST_0_SWIZ_Z(A5XX_TEX_Z) |
+                                  A5XX_TEX_CONST_0_SWIZ_W(A5XX_TEX_W));
+                            w.u32(A5XX_TEX_CONST_1_WIDTH(1) | A5XX_TEX_CONST_1_HEIGHT(1));
+                            w.u32(A5XX_TEX_CONST_2_PITCHALIGN(0) |
+                                  A5XX_TEX_CONST_2_PITCH(64) |
+                                  A5XX_TEX_CONST_2_TYPE(A5XX_TEX_2D));
+                            w.u32(A5XX_TEX_CONST_3_ARRAY_PITCH(4096));
+                            w.u32(A5XX_TEX_CONST_4_BASE_LO(static_cast<uint32_t>(dummyVa & 0xffffffffULL)));
+                            w.u32(A5XX_TEX_CONST_5_BASE_HI(static_cast<uint32_t>(dummyVa >> 32)) |
+                                  A5XX_TEX_CONST_5_DEPTH(1));
+                            for (int k = 6; k < 12; ++k) w.u32(0u);
+                        }
+                    } else {
+                        for (int k = 0; k < 12; ++k) w.u32(0u);
+                    }
+                }
+                w.reg1(REG_A5XX_TPL1_CS_TEX_COUNT, n);
+            } else {
+                w.reg1(REG_A5XX_TPL1_CS_TEX_COUNT, 0u);
+            }
         }
     }
 
@@ -3600,14 +3715,24 @@ int32_t nm_v2_batch_set_compute_bindless_at(NmV2CommandBatch *batch, uint32_t sl
                                             const uint64_t *ref_ids, const uint32_t *ref_gens,
                                             const uint16_t *ref_kinds, const uint16_t *ref_flags,
                                             const uint8_t *ref_is_write, uint32_t ref_count) {
-    (void)slot; (void)pool_id; (void)pool_gen; (void)pool_kind; (void)pool_flags;
-    (void)pool_offset; (void)pool_slice_bytes; (void)ref_gens; (void)ref_kinds; (void)ref_flags;
+    (void)pool_gen; (void)pool_kind; (void)pool_flags;
+    (void)ref_gens; (void)ref_kinds; (void)ref_flags;
     if (!batch) return NM_V2_ERR_INVALID_ARG;
     if (ref_ids && ref_is_write) {
         for (uint32_t i = 0; i < ref_count; ++i) {
             if (ref_is_write[i] && ref_ids[i]) batch->writtenTokens.insert(ref_ids[i]);
         }
     }
+    RecordedBindless bl{};
+    bl.slot = slot;
+    bl.poolId = pool_id;
+    bl.poolOffset = pool_offset;
+    bl.poolSliceBytes = pool_slice_bytes;
+    BatchOp op{};
+    op.kind = BatchOpKind::SetComputeBindless;
+    op.payloadIndex = static_cast<uint32_t>(batch->bindlessBinds.size());
+    batch->bindlessBinds.push_back(bl);
+    batch->ops.push_back(op);
     return NM_V2_OK;
 }
 
@@ -4371,6 +4496,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
 
     uint32_t emittedCompute = 0;
     bool hasComputePipeline = false;
+    bool hasComputeBindless = false;
+    RecordedBindless curCsBindless{};
     RecordedComputePipeline curCompute{};
     static const bool sA540ComputeEnabled = []() {
         const char *e = std::getenv("NM_A540_COMPUTE");
@@ -4870,6 +4997,12 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         hasComputePipeline = true;
                     }
                     break;
+                case BatchOpKind::SetComputeBindless:
+                    if (op.payloadIndex < batch->bindlessBinds.size()) {
+                        curCsBindless = batch->bindlessBinds[op.payloadIndex];
+                        hasComputeBindless = true;
+                    }
+                    break;
                 case BatchOpKind::DispatchCompute:
                     if (sA540ComputeEnabled && hasComputePipeline &&
                         op.payloadIndex < batch->computeDispatches.size()) {
@@ -4881,7 +5014,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                             emitRestoreA540(w);
                             restored = true;
                         }
-                        emitComputeDispatchA540(w, dev, curCompute, batch->computeDispatches[op.payloadIndex]);
+                        emitComputeDispatchA540(w, dev, curCompute, batch->computeDispatches[op.payloadIndex],
+                                                hasComputeBindless ? &curCsBindless : nullptr);
                         emittedCompute++;
                     }
                     break;
@@ -5379,6 +5513,7 @@ int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) {
             case BatchOpKind::SetGraphicsConstants: shifted.payloadIndex += gcBase; break;
             case BatchOpKind::SetShaderUbo: shifted.payloadIndex += suBase; break;
             case BatchOpKind::SetGraphicsBindless: shifted.payloadIndex += blBase; break;
+            case BatchOpKind::SetComputeBindless: shifted.payloadIndex += blBase; break;
             case BatchOpKind::BindComputePipeline: shifted.payloadIndex += cpBase; break;
             case BatchOpKind::DispatchCompute: shifted.payloadIndex += cdBase; break;
             default: break;
