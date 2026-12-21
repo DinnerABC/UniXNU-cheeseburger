@@ -240,7 +240,12 @@ public:
         fence[1] = 0;
         r.clean((volatile void *)fence, 8);
         recordStream(sequence, start, n, staged);
-        r.clean((volatile void *)ring, ringDwords * 4);
+        if (write >= start) {
+            r.clean((volatile void *)(ring + start), (write - start) * 4);
+        } else {
+            r.clean((volatile void *)(ring + start), (ringDwords - start) * 4);
+            if (write) r.clean((volatile void *)ring, write * 4);
+        }
         r.publish();
         r.write(RBWrite, write);
         rec.stage = 4;
