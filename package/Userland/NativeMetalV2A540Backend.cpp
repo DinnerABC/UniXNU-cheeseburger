@@ -2391,10 +2391,22 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
         }
     }
     if (!shaderVa || !cd.gx || !cd.gy || !cd.gz || !cd.lx || !cd.ly || !cd.lz) return;
-    /* Do not execute compute shaders that reference SSBO/texture descriptors
-     * until SB4_CS_SSBO/SB4_CS_TEX descriptor tables are bound, avoiding SMMU
-     * faults or GPU hangs on unbound 0x0 addresses. */
-    if (!cd.bound.empty()) return;
+
+    /* Resolve bound compute resources strictly against SMMU-mapped IOVAs.
+     * Bail cleanly if any texture or unmapped buffer is referenced so CP_EXEC_CS
+     * can never fault the SMMU or hang the GPU on an unbound 0x0 address. */
+    uint64_t ssboVas[32] = {};
+    int32_t maxSsbo = -1;
+    bool hasSsbo = cd.hasSsbo;
+    for (const auto &br : cd.bound) {
+        if (br.kind != 0u && br.kind != 1u /* buffer */) return;
+        if (br.slot >= 32u) return;
+        auto it = dev->resources.find(br.tokenId);
+        if (it == dev->resources.end() || !it->second.gpuMapped || !it->second.info.gpu_va) return;
+        ssboVas[br.slot] = it->second.info.gpu_va + br.offset;
+        if (static_cast<int32_t>(br.slot) > maxSsbo) maxSsbo = static_cast<int32_t>(br.slot);
+        if (br.isWrite) hasSsbo = true;
+    }
 
     const enum a3xx_threadsize thrsz = cp.threadsizeMode ? FOUR_QUADS : TWO_QUADS;
     const uint32_t instrlen = (cp.instrlen > 32u) ? 0u : cp.instrlen;
@@ -2426,7 +2438,7 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
 
     w.pkt4(REG_A5XX_HLSQ_CS_CNTL, 1);
     w.u32(A5XX_HLSQ_CS_CNTL_INSTRLEN(instrlen) |
-          (cd.hasSsbo ? A5XX_HLSQ_CS_CNTL_SSBO_ENABLE : 0u));
+          (hasSsbo || maxSsbo >= 0 ? A5XX_HLSQ_CS_CNTL_SSBO_ENABLE : 0u));
 
     w.pkt4(REG_A5XX_SP_CS_CONFIG, 1);
     w.u32(A5XX_SP_CS_CONFIG_CONSTOBJECTOFFSET(0) |
@@ -2461,6 +2473,43 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
               CP_LOAD_STATE4_0_NUM_UNIT(instrlen));
         w.u32(static_cast<uint32_t>(shaderVa & 0xffffffffULL) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER));
         w.u32(static_cast<uint32_t>(shaderVa >> 32));
+    }
+
+    if (!cd.pushConsts.empty()) {
+        const uint32_t nbytes = static_cast<uint32_t>(cd.pushConsts.size());
+        const uint32_t ndwords = (nbytes + 3u) / 4u;
+        const uint32_t numUnits = (ndwords + 3u) / 4u;
+        const uint32_t alignedDwords = numUnits * 4u;
+        w.pkt7(CP_LOAD_STATE4, 3 + alignedDwords);
+        w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
+              CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+              CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+              CP_LOAD_STATE4_0_NUM_UNIT(numUnits));
+        w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+        w.u32(0u);
+        for (uint32_t i = 0; i < alignedDwords; ++i) {
+            uint32_t word = 0u;
+            const size_t off = static_cast<size_t>(i) * 4u;
+            if (off < cd.pushConsts.size()) {
+                const size_t avail = std::min<size_t>(4u, cd.pushConsts.size() - off);
+                std::memcpy(&word, cd.pushConsts.data() + off, avail);
+            }
+            w.u32(word);
+        }
+    }
+
+    if (maxSsbo >= 0) {
+        const uint32_t count = static_cast<uint32_t>(maxSsbo + 1);
+        w.pkt7(CP_LOAD_STATE4, 3 + 2 * count);
+        w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
+              CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+              CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+              CP_LOAD_STATE4_0_NUM_UNIT(count));
+        w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+        w.u32(0u);
+        for (uint32_t i = 0; i < count; ++i) {
+            w.u64(ssboVas[i]);
+        }
     }
 
     w.pkt4(REG_A5XX_HLSQ_CS_NDRANGE_0, 7);
@@ -4289,7 +4338,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     bool diagHasFirstVsConst0 = false;
     uint32_t diagFirstFsConst0 = 0;
     bool diagHasFirstFsConst0 = false;
-    uint32_t diagFirstDrawPrim = 0, diagFirstDrawCnt = 0;
     bool diagHasFirstDraw = false;
     struct PerDrawDiag {
         uint32_t fo = 0xfc, hp = 0, ij = 0xfc, fr = 0, hr = 0;
@@ -4319,7 +4367,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     bool diagHasSamp0 = false;
     uint32_t diagSamp0Dw[3] = {0, 0, 0};
     uint32_t emittedIbWords = 0;
-    uint32_t lastRtW = 0, lastRtH = 0;
     uint64_t lastRtTokenId = 0;
 
     uint32_t emittedCompute = 0;
@@ -4541,8 +4588,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     }
                     inValidPass = emitSysmemPassPrepA540(w, curPass, dev);
                     if (inValidPass) {
-                        lastRtW = curPass.render_width;
-                        lastRtH = curPass.render_height;
                         if (curPass.color_count > 0 && curPass.colors[0].token_id) {
                             lastRtTokenId = curPass.colors[0].token_id;
                         }
@@ -4663,8 +4708,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     if (op.arg2 == 0 || !flushDrawState()) break;
                     if (!diagHasFirstDraw) {
                         diagHasFirstDraw = true;
-                        diagFirstDrawPrim = op.arg0;
-                        diagFirstDrawCnt = op.arg2;
                     }
                     if (dev->draw3dSubmitCount == 0 && diagDrawCnt < 3u) {
                         auto &dd = diagDraws[diagDrawCnt++];
@@ -4715,8 +4758,6 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         !idxIt->second.info.gpu_va) break;
                     if (!diagHasFirstDraw) {
                         diagHasFirstDraw = true;
-                        diagFirstDrawPrim = op.arg0 | 0x10u;
-                        diagFirstDrawCnt = op.arg2;
                     }
                     if (dev->draw3dSubmitCount == 0 && diagDrawCnt < 3u) {
                         auto &dd = diagDraws[diagDrawCnt++];
