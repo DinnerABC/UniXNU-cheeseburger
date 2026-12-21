@@ -57,8 +57,8 @@ void boot_progress_exit_fault(int pid,unsigned signal,char *out,unsigned long ca
   }
  }
  if(!f.valid)return;
- unsigned long n=snprintf(out,capacity,"p%d %.20s sig%u PC%llx LR%llx E%llx F%llx +%llx bt",
-  f.pid,f.name,signal,f.pc,f.lr,f.esr,f.far,f.slide);
+ unsigned long n=snprintf(out,capacity,"p%d %.20s sig%u PC%llx LR%llx E%llx F%llx +%llx x19=%llx x23=%llx x28=%llx bt",
+  f.pid,f.name,signal,f.pc,f.lr,f.esr,f.far,f.slide,f.x[19],f.x[23],f.x[28]);
  if(pid==proc_selfpid()) {
   uint64_t frame=f.fp;
   for(unsigned depth=0;depth<12 && frame && !(frame&15) && n+16<capacity;++depth) {
