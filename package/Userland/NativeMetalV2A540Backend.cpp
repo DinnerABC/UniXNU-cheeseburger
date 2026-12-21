@@ -599,6 +599,10 @@ struct RecordedComputeDispatch {
     bool hasSsbo = false;
     std::vector<BoundComputeResource> bound;
     std::vector<uint8_t> pushConsts;
+    uint32_t immDstOffVec4s = 0;
+    std::vector<uint8_t> immConsts;
+    uint32_t dpDstOffVec4s = 0;
+    std::vector<uint8_t> dpConsts;
 };
 
 struct RecordedPipeline {
@@ -641,6 +645,9 @@ struct RecordedGraphicsConst {
     uint32_t stage = 0;
     uint32_t dstOffVec4s = 0;
     std::vector<uint32_t> dwords;
+    uint64_t boId = 0;
+    uint64_t boOffset = 0;
+    uint32_t numVec4s = 0;
 };
 
 struct RecordedShaderUbo {
@@ -1683,7 +1690,7 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
            A5XX_SP_VS_CTRL_REG0_HALFREGFOOTPRINT(d.vs_half_regs) |
            A5XX_SP_VS_CTRL_REG0_FULLREGFOOTPRINT(d.vs_full_regs) |
            cond(vsInstrLen != 0, A5XX_SP_VS_CTRL_REG0_BUFFER) |
-           A5XX_SP_VS_CTRL_REG0_BRANCHSTACK(d.vs_branchstack) |
+           A5XX_SP_VS_CTRL_REG0_BRANCHSTACK(std::min<uint32_t>(d.vs_branchstack, 63u)) |
            0x2u);
 
     // 3. VPC_VAR_DISABLE + SP_VS_OUT_REG + SP_VS_VPC_DST_REG
@@ -2364,9 +2371,28 @@ static void emitBindlessPoolA540(Pm4Writer &w, const RecordedBindless &bl,
     }
 }
 
-static void emitGraphicsConstA540(Pm4Writer &w, const RecordedGraphicsConst &gc) {
-    if (gc.dwords.empty()) return;
+static void emitGraphicsConstA540(Pm4Writer &w, const RecordedGraphicsConst &gc, NmV2Device *dev) {
     const enum a4xx_state_block sb = (gc.stage == 0u) ? SB4_VS_SHADER : SB4_FS_SHADER;
+    if (gc.boId && gc.numVec4s > 0 && dev) {
+        auto it = dev->resources.find(gc.boId);
+        if (it != dev->resources.end() && it->second.gpuMapped && it->second.info.gpu_va &&
+            gc.boOffset < it->second.info.size_bytes) {
+            const uint64_t availVec4s = (it->second.info.size_bytes - gc.boOffset) / 16ULL;
+            const uint32_t numUnits = static_cast<uint32_t>(std::min<uint64_t>(gc.numVec4s, availVec4s));
+            if (numUnits > 0) {
+                const uint64_t va = it->second.info.gpu_va + gc.boOffset;
+                w.pkt7(CP_LOAD_STATE4, 3);
+                w.u32(CP_LOAD_STATE4_0_DST_OFF(gc.dstOffVec4s) |
+                      CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+                      CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+                      CP_LOAD_STATE4_0_NUM_UNIT(numUnits));
+                w.u32(static_cast<uint32_t>(va & 0xffffffffULL) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+                w.u32(static_cast<uint32_t>(va >> 32));
+            }
+        }
+        return;
+    }
+    if (gc.dwords.empty()) return;
     const uint32_t alignedDwords = static_cast<uint32_t>(alignUp(gc.dwords.size(), 4u));
     const uint32_t numUnits = alignedDwords / 4u;
     w.pkt7(CP_LOAD_STATE4, 3 + alignedDwords);
@@ -2381,7 +2407,35 @@ static void emitGraphicsConstA540(Pm4Writer &w, const RecordedGraphicsConst &gc)
     }
 }
 
-static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
+static void emitComputeDirectConstsA540(Pm4Writer &w, uint32_t dstOffVec4s,
+                                        const std::vector<uint8_t> &bytes,
+                                        uint32_t maxConstVec4s) {
+    if (bytes.empty() || maxConstVec4s == 0u || dstOffVec4s >= maxConstVec4s) return;
+    const uint32_t ndwords = static_cast<uint32_t>((bytes.size() + 3u) / 4u);
+    uint32_t numUnits = (ndwords + 3u) / 4u;
+    const uint32_t room = maxConstVec4s - dstOffVec4s;
+    if (numUnits > room) numUnits = room;
+    if (numUnits == 0u) return;
+    const uint32_t alignedDwords = numUnits * 4u;
+    w.pkt7(CP_LOAD_STATE4, 3 + alignedDwords);
+    w.u32(CP_LOAD_STATE4_0_DST_OFF(dstOffVec4s) |
+          CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+          CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+          CP_LOAD_STATE4_0_NUM_UNIT(numUnits));
+    w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+    w.u32(0u);
+    for (uint32_t i = 0; i < alignedDwords; ++i) {
+        uint32_t word = 0u;
+        const size_t off = static_cast<size_t>(i) * 4u;
+        if (off < bytes.size()) {
+            const size_t avail = std::min<size_t>(4u, bytes.size() - off);
+            std::memcpy(&word, bytes.data() + off, avail);
+        }
+        w.u32(word);
+    }
+}
+
+static bool emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
                                       const RecordedComputePipeline &cp,
                                       const RecordedComputeDispatch &cd,
                                       const RecordedBindless *csBl) {
@@ -2392,7 +2446,12 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
             shaderVa = it->second.info.gpu_va + cp.shaderOffset;
         }
     }
-    if (!shaderVa || !cd.gx || !cd.gy || !cd.gz || !cd.lx || !cd.ly || !cd.lz) return;
+    if (!shaderVa || !cd.gx || !cd.gy || !cd.gz || !cd.lx || !cd.ly || !cd.lz) return false;
+    if (static_cast<uint64_t>(cd.lx) * static_cast<uint64_t>(cd.ly) * static_cast<uint64_t>(cd.lz) > 1024ULL) {
+        return false;
+    }
+    // Reject oversized shaders instead of zeroing instrlen (which executes unloaded cache).
+    if (cp.instrlen > 64u) return false;
 
     /* Resolve bound compute resources strictly against SMMU-mapped IOVAs.
      * Bail cleanly if any unmapped buffer or missing texture pool is referenced
@@ -2406,21 +2465,23 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
             needsCsTex = true;
             continue;
         }
-        if (br.kind != 0u && br.kind != 1u /* buffer */) return;
-        if (br.slot >= 32u) return;
+        if (br.kind != 0u && br.kind != 1u /* buffer */) return false;
+        if (br.slot >= 32u) return false;
         auto it = dev->resources.find(br.tokenId);
-        if (it == dev->resources.end() || !it->second.gpuMapped || !it->second.info.gpu_va) return;
+        if (it == dev->resources.end() || !it->second.gpuMapped || !it->second.info.gpu_va) return false;
         ssboVas[br.slot] = it->second.info.gpu_va + br.offset;
         if (static_cast<int32_t>(br.slot) > maxSsbo) maxSsbo = static_cast<int32_t>(br.slot);
         if (br.isWrite) hasSsbo = true;
     }
-    if (needsCsTex && (!csBl || !csBl->poolId)) return;
+    if (needsCsTex && (!csBl || !csBl->poolId)) return false;
 
     const enum a3xx_threadsize thrsz = cp.threadsizeMode ? FOUR_QUADS : TWO_QUADS;
-    const uint32_t instrlen = (cp.instrlen > 32u) ? 0u : cp.instrlen;
+    const uint32_t instrlen = cp.instrlen;
     const uint32_t constlen = (cp.constlenVec4s + 3u) / 4u;
+    const uint32_t maxConstVec4s = constlen * 4u;
     const uint32_t halfRegFootprint = cp.halfRegs ? ((cp.halfRegs + 3u) / 4u) : 0u;
     const uint32_t fullRegFootprint = cp.fullRegs ? ((cp.fullRegs + 3u) / 4u) : 0u;
+    const uint32_t branchstack = std::min<uint32_t>(cp.branchstack, 63u);
     const uint32_t regInvalid = (63u << 2);
 
     w.pkt4(REG_A5XX_SP_SP_CNTL, 1);
@@ -2435,7 +2496,7 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
     w.u32(A5XX_SP_CS_CTRL_REG0_THREADSIZE(thrsz) |
           A5XX_SP_CS_CTRL_REG0_HALFREGFOOTPRINT(halfRegFootprint) |
           A5XX_SP_CS_CTRL_REG0_FULLREGFOOTPRINT(fullRegFootprint) |
-          A5XX_SP_CS_CTRL_REG0_BRANCHSTACK(cp.branchstack) |
+          A5XX_SP_CS_CTRL_REG0_BRANCHSTACK(branchstack) |
           (instrlen ? A5XX_SP_CS_CTRL_REG0_BUFFER : 0u) |
           0x2u);
 
@@ -2494,28 +2555,9 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
         w.u32(static_cast<uint32_t>(shaderVa >> 32));
     }
 
-    if (!cd.pushConsts.empty()) {
-        const uint32_t nbytes = static_cast<uint32_t>(cd.pushConsts.size());
-        const uint32_t ndwords = (nbytes + 3u) / 4u;
-        const uint32_t numUnits = (ndwords + 3u) / 4u;
-        const uint32_t alignedDwords = numUnits * 4u;
-        w.pkt7(CP_LOAD_STATE4, 3 + alignedDwords);
-        w.u32(CP_LOAD_STATE4_0_DST_OFF(0) |
-              CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-              CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
-              CP_LOAD_STATE4_0_NUM_UNIT(numUnits));
-        w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
-        w.u32(0u);
-        for (uint32_t i = 0; i < alignedDwords; ++i) {
-            uint32_t word = 0u;
-            const size_t off = static_cast<size_t>(i) * 4u;
-            if (off < cd.pushConsts.size()) {
-                const size_t avail = std::min<size_t>(4u, cd.pushConsts.size() - off);
-                std::memcpy(&word, cd.pushConsts.data() + off, avail);
-            }
-            w.u32(word);
-        }
-    }
+    emitComputeDirectConstsA540(w, 0u, cd.pushConsts, maxConstVec4s);
+    emitComputeDirectConstsA540(w, cd.immDstOffVec4s, cd.immConsts, maxConstVec4s);
+    emitComputeDirectConstsA540(w, cd.dpDstOffVec4s, cd.dpConsts, maxConstVec4s);
 
     if (maxSsbo >= 0) {
         const uint32_t count = static_cast<uint32_t>(maxSsbo + 1);
@@ -2651,6 +2693,8 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
     w.u32(cd.gz);
 
     w.waitForIdle();
+    w.reg1(REG_A5XX_HLSQ_CS_CONFIG, 0u);
+    w.reg1(REG_A5XX_SP_CS_CONFIG, 0u);
     w.pkt4(REG_A5XX_UCHE_CACHE_INVALIDATE_MIN, 5);
     w.u32(0);
     w.u32(0);
@@ -2658,6 +2702,7 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
     w.u32(0);
     w.u32(0x12u);
     w.waitForIdle();
+    return true;
 }
 
 static void emitPassEndA540(Pm4Writer &w, NmV2Device *dev) {
@@ -4631,7 +4676,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                         curFsConst8[baseDw + ci] = gc.dwords[ci];
                     }
                 }
-                emitGraphicsConstA540(w, gc);
+                emitGraphicsConstA540(w, gc, dev);
                 diagConstUploads++;
             }
             pendingConsts.clear();
@@ -5015,9 +5060,10 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                             emitRestoreA540(w);
                             restored = true;
                         }
-                        emitComputeDispatchA540(w, dev, curCompute, batch->computeDispatches[op.payloadIndex],
-                                                hasComputeBindless ? &curCsBindless : nullptr);
-                        emittedCompute++;
+                        if (emitComputeDispatchA540(w, dev, curCompute, batch->computeDispatches[op.payloadIndex],
+                                                    hasComputeBindless ? &curCsBindless : nullptr)) {
+                            emittedCompute++;
+                        }
                     }
                     break;
                 default:
@@ -5433,6 +5479,17 @@ int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch,
             b->bound_offsets, b->bound_slots, b->bound_is_write,
             b->bound_count, b->push_consts, b->push_const_bytes);
         if (rc != NM_V2_OK) return rc;
+        if (!batch->computeDispatches.empty()) {
+            auto &cd = batch->computeDispatches.back();
+            if ((b->flags & NM_V2_COMPUTE_BUNDLE_IMM_CONSTS) && b->imm_data && b->imm_byte_len > 0) {
+                cd.immDstOffVec4s = b->imm_dst_off_vec4s;
+                cd.immConsts.assign(b->imm_data, b->imm_data + b->imm_byte_len);
+            }
+            if ((b->flags & NM_V2_COMPUTE_BUNDLE_DP_CONSTS) && b->dp_data && b->dp_byte_len > 0) {
+                cd.dpDstOffVec4s = b->dp_dst_off_vec4s;
+                cd.dpConsts.assign(b->dp_data, b->dp_data + b->dp_byte_len);
+            }
+        }
     }
     return NM_V2_OK;
 }
@@ -5516,12 +5573,36 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
             }
         }
     }
-    if ((b->flags & NM_V2_DRAW_BUNDLE_VS_CONSTS) && b->vs_consts_data && b->vs_consts_byte_len > 0) {
+    if ((b->flags & NM_V2_DRAW_BUNDLE_VS_CONSTS_INDIRECT) && b->vs_consts_bo_id != 0 && b->vs_consts_num_vec4s > 0) {
+        RecordedGraphicsConst gc{};
+        gc.stage = 0u;
+        gc.dstOffVec4s = b->vs_consts_dst_off_vec4s;
+        gc.boId = b->vs_consts_bo_id;
+        gc.boOffset = b->vs_consts_bo_offset;
+        gc.numVec4s = b->vs_consts_num_vec4s;
+        BatchOp op{};
+        op.kind = BatchOpKind::SetGraphicsConstants;
+        op.payloadIndex = static_cast<uint32_t>(batch->graphicsConsts.size());
+        batch->graphicsConsts.push_back(std::move(gc));
+        batch->ops.push_back(op);
+    } else if ((b->flags & NM_V2_DRAW_BUNDLE_VS_CONSTS) && b->vs_consts_data && b->vs_consts_byte_len > 0) {
         rc = nm_v2_batch_set_graphics_constants(
             batch, 0u, b->vs_consts_dst_off_vec4s, b->vs_consts_data, b->vs_consts_byte_len);
         if (rc != NM_V2_OK) return rc;
     }
-    if ((b->flags & NM_V2_DRAW_BUNDLE_FS_CONSTS) && b->fs_consts_data && b->fs_consts_byte_len > 0) {
+    if ((b->flags & NM_V2_DRAW_BUNDLE_FS_CONSTS_INDIRECT) && b->fs_consts_bo_id != 0 && b->fs_consts_num_vec4s > 0) {
+        RecordedGraphicsConst gc{};
+        gc.stage = 4u;
+        gc.dstOffVec4s = b->fs_consts_dst_off_vec4s;
+        gc.boId = b->fs_consts_bo_id;
+        gc.boOffset = b->fs_consts_bo_offset;
+        gc.numVec4s = b->fs_consts_num_vec4s;
+        BatchOp op{};
+        op.kind = BatchOpKind::SetGraphicsConstants;
+        op.payloadIndex = static_cast<uint32_t>(batch->graphicsConsts.size());
+        batch->graphicsConsts.push_back(std::move(gc));
+        batch->ops.push_back(op);
+    } else if ((b->flags & NM_V2_DRAW_BUNDLE_FS_CONSTS) && b->fs_consts_data && b->fs_consts_byte_len > 0) {
         rc = nm_v2_batch_set_graphics_constants(
             batch, 4u, b->fs_consts_dst_off_vec4s, b->fs_consts_data, b->fs_consts_byte_len);
         if (rc != NM_V2_OK) return rc;
@@ -5530,6 +5611,10 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
         rc = nm_v2_batch_set_vertex_buffers_ex(
             batch, b->vertex_bindings, b->vertex_binding_sizes, b->vertex_binding_count,
             b->vertex_attrs, b->vertex_attr_count);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER) {
+        rc = nm_v2_batch_barrier(batch, 1u, 1u);
         if (rc != NM_V2_OK) return rc;
     }
     if (b->flags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) {
