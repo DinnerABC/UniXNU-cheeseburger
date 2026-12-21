@@ -303,10 +303,13 @@ bool NativeUfs::start(IOService *provider){
  // Own queue allocation, never CPU-write firmware's descriptors or SMMU tables.
  wr(0x24,0);wr(0x50,(UInt32)phys);wr(0x54,phys>>32);installed=true;wr(0x60,1);
  if(!wait(0x60,1,1,10000)||!nop()){IOLog("P8 UFS NOP failed; no retry\n");return false;}
- // Allocate independent 4 KiB UCD pages for slots 1..7 (zero-copy PRD-only, entry=2*s).
- // Each allocation is a single page so it never risks contiguous allocation failure (R78).
+ // Allocate independent 4 KiB UCD pages for slots 1..7 only when cb-ufs-qd=8 is requested.
+ // Default to slot 0 (proven boot path in R79) while keeping 8-slot bouncePool active.
+ unsigned reqQd=1;
+ PE_parse_boot_argn("cb-ufs-qd",&reqQd,sizeof(reqQd));
+ if(reqQd>kSlots)reqQd=kSlots;
  slotMask=1u;
- for(unsigned s=1;s<kSlots;++s){
+ for(unsigned s=1;s<reqQd;++s){
   slotDma[s]=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut|kIOMemoryPhysicallyContiguous|kIOMemoryMapperNone,4096,4096);
   if(!slotDma[s])continue;
   IOByteCount seg=0;UInt64 pa=slotDma[s]->getPhysicalSegment(0,&seg,kIOMemoryMapperNone);
@@ -315,7 +318,7 @@ bool NativeUfs::start(IOService *provider){
   bzero(slotUcd[s],4096);clean(slotUcd[s],4096);
   slotMask|=(1u<<s);
  }
- IOLog("CB UFS QD: slots=%u mask=%x (entry=2*s, zero-copy PRD)\n",(unsigned)__builtin_popcount(slotMask),slotMask);
+ IOLog("CB UFS QD: req=%u slots=%u mask=%x (entry=2*s, zero-copy PRD)\n",reqQd,(unsigned)__builtin_popcount(slotMask),slotMask);
  IOLog("P11 UFS NOP completed; enumerating read-only LUNs\n");
  UInt8 report[256]={},cdb[16]={};unsigned received=0;cdb[0]=0xa0;put32(cdb+6,sizeof(report));
  if(!command(0,cdb,sizeof(report),report,&received)){IOLog("P8 UFS REPORT LUNS failed\n");return false;}
