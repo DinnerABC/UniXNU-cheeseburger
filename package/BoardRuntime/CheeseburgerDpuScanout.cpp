@@ -212,7 +212,7 @@ extern "C" void cheeseburger_dpu_smmu_disable_persistent(void) {
 
 extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
  if (!out) return;
- for (unsigned i = 0; i < 20; ++i) out[i] = 0;
+ for (unsigned i = 0; i < 24; ++i) out[i] = 0;
  if (!gV || !gPersCb) return;
  out[0] = rd(gPersCb + 0x58); // FSR
  out[1] = rd(gPersCb + 0x60); // FAR lo
@@ -238,6 +238,10 @@ extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out) {
  out[17] = rd(gPersCb + 0x30); // CB TCR
  out[18] = rd(gPersCb + 0x38); // CB MAIR0
  out[19] = gPersBank;
+ out[20] = gPersCb;            // CB offset
+ out[21] = rd(0x20);           // IDR0
+ out[22] = rd(0x24);           // IDR1
+ out[23] = rd(0x28);           // IDR2
 }
 
 extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t gopBytes) {
@@ -419,6 +423,7 @@ extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
  const unsigned slotEntries = kPersSlotTables * 512;
  if (pageCount > slotEntries) return 0;
 
+ IOLockLock(gPersLock);
  const unsigned slot = gPersNextSlot;
  uint64_t *l3 = gPersTables + 1024 + size_t(slot) * slotEntries;
  const uint64_t attrs = (1ULL << 10) | (1ULL << 6) | 3ULL;
@@ -429,13 +434,13 @@ extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
  while (off < mapBytes) {
   IOByteCount segLen = 0;
   const IOPhysicalAddress pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
-  if (!pa || !segLen || (pa & 4095)) return 0;
+  if (!pa || !segLen || (pa & 4095)) { IOLockUnlock(gPersLock); return 0; }
   uint64_t remain = mapBytes - off;
   if (segLen > remain) segLen = remain;
   uint64_t chunk = 0;
   while (chunk < segLen && idx < pageCount) {
    const uint64_t p = uint64_t(pa) + chunk;
-   if (p >= paLimit) return 0;
+   if (p >= paLimit) { IOLockUnlock(gPersLock); return 0; }
    l3[idx++] = p | attrs;
    chunk += 4096;
   }
@@ -444,13 +449,12 @@ extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
  while (idx < slotEntries) l3[idx++] = 0;
  persClean(l3, kPersSlotTables * 4096);
 
- IOLockLock(gPersLock);
  const bool synced = persTlbFlush(gPersCb);
- IOLockUnlock(gPersLock);
- if (!synced) return 0;
+ if (!synced) { IOLockUnlock(gPersLock); return 0; }
 
  gPersLastSlot = slot;
  gPersNextSlot = (slot + 1) % kPersSlots;
+ IOLockUnlock(gPersLock);
  if (outSlot) *outSlot = slot;
  return kPersWindow + slot * kPersSlotBytes;
 }
