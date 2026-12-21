@@ -329,7 +329,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static constexpr size_t kReqSurfacesOff = 2624;
 #endif
     bool vsyncWanted() const {
-        const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kVsyncQueueOff,sizeof(head));return head;
+        const unsigned char *base=reinterpret_cast<const unsigned char *>(this);
+#ifdef UNIXNU_OS_IOS16
+        const size_t offs[]={4960,4976,4992,5040};
+        for(size_t off:offs){
+            const void *head=nullptr;
+            memcpy(&head,base+off,sizeof(head));
+            if(head)return true;
+        }
+        return false;
+#else
+        const void *head=nullptr;memcpy(&head,base+kVsyncQueueOff,sizeof(head));return head;
+#endif
     }
     // Selector 72's registration of a vsync client ends in kickSwapQueue (slot 290), which arms the tick; the tick stops by itself once
     // the last client is removed.
@@ -337,9 +348,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         static unsigned armDiag=0;
         if(!vsyncTimer || vsyncArmed)return;
         if(!vsyncWanted()){
-            if(armDiag<3){++armDiag;IOLog("CB DISP vsync: arm skip off=%zu head=0\n",kVsyncQueueOff);}
+            if(armDiag<5){
+                ++armDiag;
+#ifdef UNIXNU_OS_IOS16
+                const unsigned char *base=reinterpret_cast<const unsigned char *>(this);
+                uint64_t q0=0,q1=0,q2=0,q3=0;
+                memcpy(&q0,base+4960,8);memcpy(&q1,base+4976,8);memcpy(&q2,base+4992,8);memcpy(&q3,base+5040,8);
+                IOLog("CB DISP vsync: arm skip q4960=%llx q4976=%llx q4992=%llx q5040=%llx\n",q0,q1,q2,q3);
+#else
+                IOLog("CB DISP vsync: arm skip off=%zu head=0\n",kVsyncQueueOff);
+#endif
+            }
             return;
         }
+        if(armDiag<5){++armDiag;IOLog("CB DISP vsync: armed hz=%u\n",vsyncHz);}
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
         vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
     }
