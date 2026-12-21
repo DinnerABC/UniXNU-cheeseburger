@@ -4931,4 +4931,404 @@ void nm_v2_a540_diag_meta(uint64_t handle, const char *text) {
                         nullptr, nullptr, nullptr, nullptr);
 }
 
+// ============================================================================
+// Upstream NativeMetal main (v6 FFI) compatibility shims for Adreno 540
+// ============================================================================
+
+NmEmitStatus nm_a740_compute_d32s8_stencil_plane_ubwc(uint32_t width, uint32_t height,
+                                                      uint32_t sample_count,
+                                                      uint64_t *out_stencil_offset,
+                                                      NmA740Tiled63Layout *out_stencil_layout) {
+    (void)width; (void)height; (void)sample_count;
+    if (out_stencil_offset) *out_stencil_offset = 0;
+    if (out_stencil_layout) std::memset(out_stencil_layout, 0, sizeof(*out_stencil_layout));
+    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+}
+
+NmEmitStatus nm_a740_compute_ubwc4_mip_layout(uint32_t width, uint32_t height,
+                                              uint16_t pixel_format, uint32_t sample_count,
+                                              uint32_t mip_levels, uint32_t layers,
+                                              NmA740Ubwc4MipLayout *out_mip_layout) {
+    (void)width; (void)height; (void)pixel_format; (void)sample_count;
+    (void)mip_levels; (void)layers;
+    if (out_mip_layout) std::memset(out_mip_layout, 0, sizeof(*out_mip_layout));
+    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+}
+
+NmEmitStatus nm_a740_pack_buffer_u8_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                               uint32_t out_dwords[16]) {
+    if (!out_dwords) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    std::memset(out_dwords, 0, 64);
+    out_dwords[12] = static_cast<uint32_t>(gpu_va & 0xffffffffULL);
+    out_dwords[13] = static_cast<uint32_t>(gpu_va >> 32);
+    out_dwords[14] = static_cast<uint32_t>(size_bytes & 0xffffffffULL);
+    out_dwords[15] = kA540DescMagicTex;
+    return NM_EMIT_OK;
+}
+
+NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
+    if (!out_dwords) return NM_EMIT_ERR_INVALID_ARGUMENT;
+    std::memset(out_dwords, 0, 64);
+    out_dwords[15] = kA540DescMagicTex;
+    return NM_EMIT_OK;
+}
+
+void nm_pm4_a740_get_fb_guard_stats(struct NmPm4FbGuardStats *out_stats) {
+    if (out_stats) std::memset(out_stats, 0, 40);
+}
+
+uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) { return 0; }
+
+void nm_pm4_a740_get_pass_emit_stats(struct NmPm4PassEmitStats *out_stats) {
+    if (out_stats) std::memset(out_stats, 0, 24);
+}
+
+int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache,
+                                   uint32_t invalidate_cache, uint32_t src_stages,
+                                   uint32_t dst_stages, uint32_t res_hints) {
+    (void)src_stages; (void)dst_stages; (void)res_hints;
+    return nm_v2_batch_barrier(batch, flush_cache, invalidate_cache);
+}
+
+int32_t nm_v2_batch_begin_render_pass_mrt_full(NmV2CommandBatch *batch,
+                                               const NmV2RenderPassDesc *desc,
+                                               const NmV2RenderAttachmentDesc *resolves_8,
+                                               uint32_t resolve_mask,
+                                               const NmV2RenderAttachmentDesc *separate_stencil,
+                                               uint32_t render_array_length,
+                                               const NmV2VisibilityPassDesc *visibility) {
+    (void)separate_stencil; (void)visibility;
+    return nm_v2_batch_begin_render_pass_mrt_ex(batch, desc, resolves_8, resolve_mask,
+                                                render_array_length ? render_array_length : 1u);
+}
+
+int32_t nm_v2_batch_blit_copy_buffer_before_active_pass(NmV2CommandBatch *batch,
+                                                        uint64_t src_id, uint32_t src_gen,
+                                                        uint16_t src_kind, uint16_t src_flags,
+                                                        uint64_t src_offset,
+                                                        uint64_t dst_id, uint32_t dst_gen,
+                                                        uint16_t dst_kind, uint16_t dst_flags,
+                                                        uint64_t dst_offset, uint64_t size_bytes) {
+    return nm_v2_batch_blit_copy_buffer(batch, src_id, src_gen, src_kind, src_flags, src_offset,
+                                        dst_id, dst_gen, dst_kind, dst_flags, dst_offset,
+                                        size_bytes);
+}
+
+int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch,
+                                          const NmV2ComputeBundle *bundle) {
+    (void)bundle;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) {
+    (void)bundle;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
+                                      const NmV2ImportSeed *import_seeds,
+                                      uint32_t import_seed_count, uint64_t *out_fence_value) {
+    (void)import_seeds; (void)import_seed_count;
+    return nm_v2_batch_commit(dev, batch, out_fence_value);
+}
+
+int32_t nm_v2_batch_draw_indexed_multi(NmV2CommandBatch *batch,
+                                       const NmV2DrawIndexedItem *items, uint32_t count) {
+    if (!batch) return NM_V2_ERR_INVALID_ARG;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &it = items[i];
+        int32_t rc = nm_v2_batch_draw_indexed_primitives_ex(
+            batch, it.primitive_type, it.index_token_id, it.index_token_gen,
+            it.index_token_kind, it.index_token_flags, it.index_buffer_offset,
+            it.index_type, it.index_count, it.instance_count,
+            it.base_vertex, it.base_instance, it.prim_restart_flags, it.prim_restart_index);
+        if (rc != NM_V2_OK) return rc;
+    }
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_batch_draw_indexed_multi_ubo(NmV2CommandBatch *batch,
+                                           const NmV2DrawIndexedItem *items, uint32_t count,
+                                           const NmV2ShaderUboBinding *vertex_buffer,
+                                           const uint64_t *offsets) {
+    (void)vertex_buffer; (void)offsets;
+    return nm_v2_batch_draw_indexed_multi(batch, items, count);
+}
+
+int32_t nm_v2_batch_fence_sync_scoped(NmV2CommandBatch *batch, uint32_t is_signal,
+                                      uint32_t src_stages, uint32_t dst_stages,
+                                      uint32_t res_hints) {
+    (void)is_signal; (void)src_stages; (void)dst_stages; (void)res_hints;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_has_write_to_any_exact(NmV2Device *dev, NmV2CommandBatch *batch,
+                                           const uint64_t *token_ids, uint32_t count) {
+    (void)dev;
+    if (!batch || !token_ids) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (batch->writtenTokens.count(token_ids[i])) return 1;
+    }
+    return 0;
+}
+
+uint32_t nm_v2_batch_import_roots(NmV2Device *dev, const NmV2CommandBatch *batch,
+                                  uint64_t *out_roots, uint32_t max_roots) {
+    (void)dev; (void)batch; (void)out_roots; (void)max_roots;
+    return 0;
+}
+
+int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src) {
+    if (!dst || !src) return NM_V2_ERR_INVALID_ARG;
+    dst->ops.insert(dst->ops.end(), src->ops.begin(), src->ops.end());
+    dst->writtenTokens.insert(src->writtenTokens.begin(), src->writtenTokens.end());
+    dst->blitOps += src->blitOps;
+    dst->renderPasses += src->renderPasses;
+    dst->drawOps += src->drawOps;
+    dst->computeOps += src->computeOps;
+    src->ops.clear();
+    src->writtenTokens.clear();
+    src->blitOps = src->renderPasses = src->drawOps = src->computeOps = 0;
+    return NM_V2_OK;
+}
+
+uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch) {
+    return batch ? static_cast<uint32_t>(batch->ops.size()) : 0u;
+}
+
+int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch,
+                                      const NmV2ShaderUboPatch *patches, uint32_t patch_count) {
+    (void)patches; (void)patch_count;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t color_index,
+                                           uint32_t store_action,
+                                           const NmV2RenderAttachmentDesc *resolve_desc) {
+    (void)color_index; (void)store_action; (void)resolve_desc;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_set_compute_concurrent(NmV2CommandBatch *batch, uint32_t concurrent) {
+    (void)concurrent;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action) {
+    (void)store_action;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action) {
+    (void)store_action;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset) {
+    (void)mode; (void)offset;
+    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_batch_snapshot_write_root_bloom(NmV2Device *dev, NmV2CommandBatch *batch,
+                                              uint64_t *out_bloom8) {
+    (void)dev; (void)batch;
+    if (out_bloom8) std::memset(out_bloom8, 0, sizeof(uint64_t) * 8u);
+    return NM_V2_OK;
+}
+
+uint32_t nm_v2_block_width(uint16_t pixel_format) { (void)pixel_format; return 1u; }
+uint32_t nm_v2_block_height(uint16_t pixel_format) { (void)pixel_format; return 1u; }
+uint32_t nm_v2_block_size_bytes(uint16_t pixel_format) { return nm_v2_bytes_per_pixel(pixel_format); }
+
+uint32_t nm_v2_format_block_info(uint16_t pixel_format, uint32_t *out_block_w,
+                                 uint32_t *out_block_h, uint32_t *out_bytes_per_block) {
+    if (out_block_w) *out_block_w = 1u;
+    if (out_block_h) *out_block_h = 1u;
+    if (out_bytes_per_block) *out_bytes_per_block = nm_v2_bytes_per_pixel(pixel_format);
+    return 0u;
+}
+
+uint32_t nm_v2_is_bc_format(uint16_t pixel_format) { (void)pixel_format; return 0u; }
+
+NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd) {
+    (void)template_bnd;
+    return nullptr;
+}
+
+void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso) { (void)pso; }
+
+int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev, const NmV2RenderPipelineDesc *desc,
+                                     const NmV2RenderPipelineMrtExt *mrt_ext,
+                                     const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                     const NmV2RenderPipelineExt2 *ext2,
+                                     uint32_t *out_dwords, uint32_t max_dwords,
+                                     uint32_t *out_written_dwords) {
+    (void)dev; (void)desc; (void)mrt_ext; (void)linkage_ext; (void)ext2;
+    (void)out_dwords; (void)max_dwords;
+    if (out_written_dwords) *out_written_dwords = 0;
+    return NM_V2_ERR_UNSUPPORTED;
+}
+
+int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev, const NmV2RenderPipelineDesc *desc,
+                                             const NmV2RenderPipelineMrtExt *mrt_ext,
+                                             const NmV2RenderPipelineLinkageExt *linkage_ext,
+                                             const NmV2RenderPipelineExt2 *ext2,
+                                             uint32_t *out_dwords, uint32_t max_dwords,
+                                             uint32_t *out_written_dwords) {
+    return nm_v2_compile_pso_draw_state(dev, desc, mrt_ext, linkage_ext, ext2,
+                                        out_dwords, max_dwords, out_written_dwords);
+}
+
+int32_t nm_v2_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0,
+                                         uint16_t pixel_format, uint32_t mip_levels,
+                                         uint32_t array_layers, NmV2LinearMipLayout *out_layout) {
+    return nm_v2_compute_linear_mip_layout(width0, height0, pixel_format, mip_levels,
+                                           array_layers, out_layout);
+}
+
+int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted,
+                                 uint64_t *out_completed) {
+    if (!dev) return NM_V2_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> g(dev->lock);
+    if (out_submitted) *out_submitted = dev->lastSubmittedFence;
+    if (out_completed) *out_completed = dev->lastCompletedFence;
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_device_purge_pools(NmV2Device *dev) { return dev ? NM_V2_OK : NM_V2_ERR_INVALID_ARG; }
+
+int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms,
+                                      uint64_t *out_next_retry_ms) {
+    (void)max_idle_ms;
+    if (out_next_retry_ms) *out_next_retry_ms = 5000;
+    return dev ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure) {
+    if (out_under_pressure) *out_under_pressure = 0;
+    return dev ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+}
+
+int32_t nm_v2_link_scanout_address(NmV2Device *dev, uint64_t address, uint64_t comp_id,
+                                   uint32_t comp_gen, uint16_t comp_kind, uint16_t comp_flags,
+                                   uint32_t pixel_offset, uint32_t pixel_pitch,
+                                   uint32_t flag_pitch, uint32_t total_bytes) {
+    (void)dev; (void)address; (void)comp_id; (void)comp_gen; (void)comp_kind;
+    (void)comp_flags; (void)pixel_offset; (void)pixel_pitch; (void)flag_pitch; (void)total_bytes;
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_resource_is_self_gpu_dirty(NmV2Device *dev, uint64_t token_id,
+                                         uint32_t token_generation, uint16_t token_kind,
+                                         uint16_t token_flags) {
+    (void)token_generation; (void)token_kind; (void)token_flags;
+    if (!dev) return 0;
+    std::lock_guard<std::mutex> g(dev->lock);
+    auto it = dev->resources.find(token_id);
+    return (it != dev->resources.end() && it->second.gpuDirty) ? 1 : 0;
+}
+
+int32_t nm_v2_resource_mark_cpu_written_range(NmV2Device *dev, uint64_t token_id,
+                                              uint32_t token_generation, uint16_t token_kind,
+                                              uint16_t token_flags, uint64_t byte_offset,
+                                              uint64_t byte_len) {
+    (void)byte_offset; (void)byte_len;
+    return nm_v2_resource_mark_cpu_written(dev, token_id, token_generation, token_kind,
+                                           token_flags);
+}
+
+int32_t nm_v2_resource_pair_ubwc_companion(NmV2Device *dev, uint64_t ios_id, uint32_t ios_gen,
+                                           uint16_t ios_kind, uint16_t ios_flags,
+                                           uint64_t comp_id, uint32_t comp_gen,
+                                           uint16_t comp_kind, uint16_t comp_flags,
+                                           uint32_t pixel_offset, uint32_t pixel_pitch,
+                                           uint32_t flag_pitch, uint32_t total_bytes) {
+    (void)dev; (void)ios_id; (void)ios_gen; (void)ios_kind; (void)ios_flags;
+    (void)comp_id; (void)comp_gen; (void)comp_kind; (void)comp_flags;
+    (void)pixel_offset; (void)pixel_pitch; (void)flag_pitch; (void)total_bytes;
+    return NM_V2_ERR_UNSUPPORTED;
+}
+
+int32_t nm_v2_resource_redescribe_for_reuse(NmV2Device *dev, uint64_t token_id,
+                                            uint32_t token_gen, uint16_t token_kind,
+                                            uint16_t token_flags, uint64_t min_size_bytes,
+                                            uint16_t layout, uint16_t pixel_format,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t stride_bytes, uint32_t sample_count) {
+    (void)dev; (void)token_id; (void)token_gen; (void)token_kind; (void)token_flags;
+    (void)min_size_bytes; (void)layout; (void)pixel_format; (void)width; (void)height;
+    (void)stride_bytes; (void)sample_count;
+    return NM_V2_ERR_UNSUPPORTED;
+}
+
+int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev, uint64_t token_id, uint32_t token_gen,
+                                        uint16_t token_kind, uint16_t token_flags,
+                                        uint32_t width, uint32_t height, uint16_t pixel_format,
+                                        uint32_t sample_count, uint32_t stride_bytes) {
+    (void)dev; (void)token_id; (void)token_gen; (void)token_kind; (void)token_flags;
+    (void)width; (void)height; (void)pixel_format; (void)sample_count; (void)stride_bytes;
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_resource_set_ubwc_explicit(NmV2Device *dev, uint64_t token_id, uint64_t pixel_va,
+                                         uint64_t flag_va, uint32_t flag_pitch,
+                                         uint32_t flag_layer_size) {
+    (void)dev; (void)token_id; (void)pixel_va; (void)flag_va;
+    (void)flag_pitch; (void)flag_layer_size;
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_resource_try_retire_for_reuse(NmV2Device *dev, uint64_t token_id,
+                                            uint32_t token_gen, uint16_t token_kind,
+                                            uint16_t token_flags, uint32_t *out_reusable) {
+    (void)dev; (void)token_id; (void)token_gen; (void)token_kind; (void)token_flags;
+    if (out_reusable) *out_reusable = 0;
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_resource_wait_idle(NmV2Device *dev, uint64_t token_id, uint32_t token_gen,
+                                 uint16_t token_kind, uint16_t token_flags, uint64_t timeout_ns) {
+    (void)token_id; (void)token_gen; (void)token_kind; (void)token_flags;
+    if (!dev) return NM_V2_ERR_INVALID_ARG;
+    uint64_t f = 0;
+    {
+        std::lock_guard<std::mutex> g(dev->lock);
+        f = dev->lastSubmittedFence;
+    }
+    return nm_v2_wait_fence(dev, f, timeout_ns);
+}
+
+int32_t nm_v2_resources_mark_cpu_written_batch(NmV2Device *dev, const NmV2ResourceInfo *infos,
+                                               size_t count) {
+    if (!dev || (count && !infos)) return NM_V2_ERR_INVALID_ARG;
+    for (size_t i = 0; i < count; ++i) {
+        (void)nm_v2_resource_mark_cpu_written(dev, infos[i].token_id, infos[i].token_generation,
+                                              infos[i].token_kind, infos[i].token_flags);
+    }
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_resources_try_retire_for_reuse_batch(NmV2Device *dev, const uint64_t *token_ids,
+                                                   const uint32_t *token_gens,
+                                                   const uint16_t *token_kinds,
+                                                   const uint16_t *token_flags, uint32_t count,
+                                                   uint32_t *out_reusable) {
+    (void)dev; (void)token_ids; (void)token_gens; (void)token_kinds; (void)token_flags;
+    if (out_reusable) {
+        for (uint32_t i = 0; i < count; ++i) out_reusable[i] = 0;
+    }
+    return NM_V2_OK;
+}
+
+int32_t nm_v2_token_never_gpu_written(NmV2Device *dev, uint64_t token_id) {
+    (void)dev; (void)token_id;
+    return 0;
+}
+
+int32_t nm_v2_tokens_never_gpu_written_exact(NmV2Device *dev, const uint64_t *token_ids,
+                                             uint32_t count) {
+    (void)dev; (void)token_ids; (void)count;
+    return 0;
+}
+
 } // extern "C"
