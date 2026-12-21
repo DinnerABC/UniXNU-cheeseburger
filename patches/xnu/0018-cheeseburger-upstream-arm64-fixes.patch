@@ -1,0 +1,185 @@
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -869,7 +869,10 @@ SavePanicInfo(
+ 	 * and see your PC here, look down a few frames to see your
+ 	 * early-boot panic there.
+ 	 */
+-	while (!panic_info || panic_info->eph_panic_log_offset == 0) {
++	if (!panic_info) {
++		return;
++	}
++	while (panic_info->eph_panic_log_offset == 0) {
+ 		// rdar://87170225 (PanicHardening: audit panic code for naked spinloops)
+ 		// rdar://88094367 (Add test hooks for panic at different stages in XNU)
+ 		;
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -691,8 +691,7 @@ PE_update_panicheader_nestedpanic()
+ 	 * if the panic header pointer is bogus (e.g. someone stomped on it) then bail.
+ 	 */
+ 	if (!panic_info) {
+-		/* if this happens in development then blow up bigly */
+-		assert(panic_info);
++		/* Platforms without a panic region keep panic_info NULL; avoid recursive asserts on nested panics. */
+ 		return;
+ 	}
+ 
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -472,6 +472,33 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	/*
++	 * Generic ARM64 configs leave __ARM_V8_CRYPTO_EXTENSIONS__ undefined;
++	 * probe EL0-visible crypto extensions dynamically from ID_AA64ISAR0_EL1.
++	 */
++	{
++		uint64_t aes = isar0 & ID_AA64ISAR0_EL1_AES_MASK;
++		bool has_aes = aes >= ID_AA64ISAR0_EL1_AES_EN;
++		bool has_pmull = aes >= ID_AA64ISAR0_EL1_AES_PMULL_EN;
++		bool has_sha1 = (isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN;
++		bool has_sha256 = (isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN;
++		if (has_aes) {
++			gARM_FEAT_AES = 1;
++		}
++		if (has_pmull) {
++			gARM_FEAT_PMULL = 1;
++		}
++		if (has_sha1) {
++			gARM_FEAT_SHA1 = 1;
++		}
++		if (has_sha256) {
++			gARM_FEAT_SHA256 = 1;
++		}
++		if (has_aes && has_pmull && has_sha1 && has_sha256) {
++			bits |= kHasARMv8Crypto;
++		}
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1442,9 +1442,20 @@ IOPlatformExpert::publishPlatformUUIDAndSerial( void )
+ 	if (!gIOPlatformUUIDAndSerialDone) {
+ 		// Parse the serial-number data and publish a user-readable string
+ 		if (NULL == getProvider()->getProperty(kIOPlatformSerialNumberKey)) {
+-			OSData* mydata = (OSData*) (getProvider()->getProperty("serial-number"));
++			OSData* mydata = OSDynamicCast(OSData, getProvider()->getProperty("serial-number"));
+ 			if (mydata != NULL) {
+ 				OSString *serNoString = createSystemSerialNumberString(mydata);
++				if (serNoString == NULL && mydata->getLength() > 0) {
++					const char *raw = (const char *)mydata->getBytesNoCopy();
++					unsigned int len = mydata->getLength();
++					char sbuf[64] = {};
++					unsigned int copyLen = len < sizeof(sbuf) - 1 ? len : (unsigned int)(sizeof(sbuf) - 1);
++					memcpy(sbuf, raw, copyLen);
++					sbuf[copyLen] = '\0';
++					if (sbuf[0] != '\0') {
++						serNoString = OSString::withCString(sbuf);
++					}
++				}
+ 				if (serNoString != NULL) {
+ 					getProvider()->setProperty(kIOPlatformSerialNumberKey, serNoString);
+ 					serNoString->release();
+diff --git a/bsd/net/necp.c b/bsd/net/necp.c
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -8398,30 +8398,30 @@ necp_socket_check_policy(struct necp_kernel_socket_policy *kernel_policy,
+ 				return FALSE;
+ 			}
+ 		}
++	}
+ 
+-		// Check signing identifier only after APP ID matched
+-		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
+-		    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-			u_int8_t matched = necp_boolean_state_false;
+-			const char *signing_id = cs_identity_get(proc ? proc : current_proc());
+-			NECP_DATA_TRACE_LOG_CONDITION_STR(debug, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
+-			    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
+-			    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
+-			    signing_id ? signing_id : "<n/a>");
+-			if (signing_id != NULL) {
+-				size_t signing_id_size = strlen(signing_id) + 1;
+-				if (memcmp(signing_id, kernel_policy->cond_signing_identifier, signing_id_size) == 0) {
+-					matched = necp_boolean_state_true;
+-				}
++	// Evaluate SIGNING_IDENTIFIER rules even when APP_ID is not present
++	if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
++	    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++		u_int8_t matched = necp_boolean_state_false;
++		const char *signing_id = cs_identity_get(proc ? proc : current_proc());
++		NECP_DATA_TRACE_LOG_CONDITION_STR(debug, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
++		    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
++		    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
++		    signing_id ? signing_id : "<n/a>");
++		if (signing_id != NULL && kernel_policy->cond_signing_identifier != NULL) {
++			size_t signing_id_size = strlen(signing_id) + 1;
++			if (memcmp(signing_id, kernel_policy->cond_signing_identifier, signing_id_size) == 0) {
++				matched = necp_boolean_state_true;
+ 			}
++		}
+ 
+-			if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-				if (matched == necp_boolean_state_true) {
+-					return FALSE;
+-				}
+-			} else {
+-				if (matched != necp_boolean_state_true) {
+-					return FALSE;
+-				}
++		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++			if (matched == necp_boolean_state_true) {
++				return FALSE;
++			}
++		} else {
++			if (matched != necp_boolean_state_true) {
++				return FALSE;
+ 			}
+ 		}
+ 	}
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1514,6 +1514,20 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	}
+ #endif
+ 
++	extern int get_system_inshutdown(void);
++	if (get_system_inshutdown() && p == initproc) {
++		printf("shutdown: preventing pid 1 teardown during system shutdown (rv=0x%x)\n", rv);
++		os_reason_free(exit_reason);
++		if (current_proc() == p) {
++			thread_terminate(self);
++			if (thread_can_terminate) {
++				thread_exception_return();
++				/* NOTREACHED */
++			}
++		}
++		return 0;
++	}
++
+ 	/*
+ 	 * If a thread in this task has already
+ 	 * called exit(), then halt any others
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -595,7 +595,9 @@ proc_shutdown(int only_non_dext)
+ 	if (p && p != self) {
+ 		psignal(p, SIGTERM);
+ 	}
+-	proc_rele(p);
++	if (p) {
++		proc_rele(p);
++	}
+ 
+ 	printf("Killing all processes ");
+ 
