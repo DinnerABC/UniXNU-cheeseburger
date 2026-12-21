@@ -75,7 +75,7 @@ class NativeUfs : public IOService {
  bool poisoned=false,installed=false,dma64=false; unsigned readProofs=0;
  UInt32 oldLo=0,oldHi=0,oldRun=0,oldIE=0;
  struct UfsPrd { UInt64 addr; UInt32 bytes; };
- static constexpr unsigned kMaxPrds = 64;
+ static constexpr unsigned kMaxPrds = 128;
  UInt32 rd(unsigned o) {UInt32 v=*reinterpret_cast<volatile UInt32*>(hc+o);asm volatile("dmb oshld":::"memory");return v;}
  void wr(unsigned o,UInt32 v) {asm volatile("dsb sy":::"memory");*reinterpret_cast<volatile UInt32*>(hc+o)=v;asm volatile("dsb sy":::"memory");}
  static void clean(const void *p,unsigned n,bool invalidate=false) {
@@ -595,6 +595,7 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
 volatile uint64_t native_ufs_verified_blocks = 0;
 // Time spent hashing/verifying and reading from the UFS transport, in generic-timer ticks (diagnostic only).
 volatile uint64_t native_ufs_verify_ticks = 0, native_ufs_read_ticks = 0;
+volatile uint64_t native_ufs_copy_ticks = 0, native_ufs_total_ticks = 0;
 static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
 volatile uint32_t native_ufs_integrity_failures = 0;
 
@@ -798,7 +799,9 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
       return kIOReturnSuccess;
     }
     uint64_t copy (uint64_t offset, const void *data, uint64_t length) {
+      uint64_t t0 = timerTicks ();
       uint64_t copied = buffer->writeBytes (offset, data, length);
+      __atomic_fetch_add (&native_ufs_copy_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
       if (copied == length) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
       return copied;
     }
@@ -807,7 +810,9 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
     , &verified
 #endif
   };
+  uint64_t totalT0 = timerTicks ();
   UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
+  __atomic_fetch_add (&native_ufs_total_ticks, timerTicks () - totalT0, __ATOMIC_RELAXED);
   IOReturn result = outcome.status;
   uint64_t done = outcome.done;
   if (result != kIOReturnSuccess) {

@@ -1420,6 +1420,11 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
         status=kIOReturnUnsupported;
         break;
     }
+    if(status!=kIOReturnSuccess){
+        static unsigned abiFailLog=0;
+        if(abiFailLog++<32)IOLog("CB GPU abi fail slot=%d sel=%u rc=%x in=%u out=%u\n",
+            clientSlot_,method,status,(unsigned)input_size,(unsigned)output_size);
+    }
     IOLockUnlock(lock_);
     native_adreno_service_stats[10]=uint32_t(status);
     return status;
