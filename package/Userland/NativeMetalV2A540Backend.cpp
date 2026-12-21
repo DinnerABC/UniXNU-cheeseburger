@@ -4569,6 +4569,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 vertexDirty = false;
             }
             for (const auto &ubo : pendingUbos) {
+                if (ubo.stage != 0u && ubo.stage != 4u) continue;
                 auto uit = dev->resources.find(ubo.bufId);
                 if (uit == dev->resources.end() || !uit->second.gpuMapped) continue;
                 const uint32_t st = (ubo.stage == 0u) ? 0u : 1u;
@@ -5406,14 +5407,146 @@ int32_t nm_v2_batch_blit_copy_buffer_before_active_pass(NmV2CommandBatch *batch,
 }
 
 int32_t nm_v2_batch_commit_compute_bundle(NmV2CommandBatch *batch,
-                                          const NmV2ComputeBundle *bundle) {
-    (void)bundle;
-    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+                                          const NmV2ComputeBundle *b) {
+    if (!batch || !b) return NM_V2_ERR_INVALID_ARG;
+    int32_t rc = NM_V2_OK;
+    if (b->flags & NM_V2_COMPUTE_BUNDLE_BINDLESS) {
+        rc = nm_v2_batch_set_compute_bindless_at(
+            batch, b->bl_slot,
+            b->bl_pool_id, b->bl_pool_gen, b->bl_pool_kind, b->bl_pool_flags,
+            b->bl_offset, b->bl_slice_bytes,
+            b->bl_ref_ids, b->bl_ref_gens, b->bl_ref_kinds, b->bl_ref_flags,
+            b->bl_ref_writes, b->bl_ref_count);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if ((b->flags & NM_V2_COMPUTE_BUNDLE_CONSTS_UBO) && b->ubo_id != 0) {
+        rc = nm_v2_batch_set_shader_ubo(
+            batch, 5u /* compute */, b->ubo_idx,
+            b->ubo_id, b->ubo_gen, b->ubo_kind, b->ubo_flags,
+            b->ubo_offset, b->ubo_size);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_COMPUTE_BUNDLE_DISPATCH) {
+        rc = nm_v2_batch_dispatch_compute_ex(
+            batch, b->gx, b->gy, b->gz, b->lx, b->ly, b->lz,
+            b->bound_ids, b->bound_gens, b->bound_kinds,
+            b->bound_offsets, b->bound_slots, b->bound_is_write,
+            b->bound_count, b->push_consts, b->push_const_bytes);
+        if (rc != NM_V2_OK) return rc;
+    }
+    return NM_V2_OK;
 }
 
-int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle) {
-    (void)bundle;
-    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *b) {
+    if (!batch || !b) return NM_V2_ERR_INVALID_ARG;
+    int32_t rc = NM_V2_OK;
+    if ((b->flags & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) && b->pipe_desc) {
+        rc = nm_v2_batch_bind_render_pipeline_full_ext2(
+            batch, b->pipe_desc, b->mrt_ext, b->linkage_ext, b->ext2,
+            b->vs_pvt_id, b->vs_pvt_gen, b->vs_pvt_kind, b->vs_pvt_flags,
+            b->fs_pvt_id, b->fs_pvt_gen, b->fs_pvt_kind, b->fs_pvt_flags,
+            b->fill_mode);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if ((b->flags & NM_V2_DRAW_BUNDLE_VIEWPORTS) && b->viewports && b->viewport_count > 0) {
+        rc = nm_v2_batch_set_viewports_scissors(batch, b->viewports, b->viewport_count);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_BLEND_COLOR) {
+        rc = nm_v2_batch_set_blend_color(batch, b->blend_color[0], b->blend_color[1],
+                                         b->blend_color[2], b->blend_color[3]);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_DEPTH_BIAS) {
+        rc = nm_v2_batch_set_depth_bias(batch, b->depth_bias, b->depth_slope_scale,
+                                        b->depth_bias_clamp, b->depth_clip_clamp,
+                                        b->depth_bias_flags);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_DEPTH_STENCIL) {
+        rc = nm_v2_batch_set_depth_stencil_ex(
+            batch, b->depth_test_enable, b->depth_write_enable, b->depth_compare_func,
+            b->stencil_enable, b->stencil_front_word, b->stencil_back_word,
+            b->stencil_front_read_mask, b->stencil_back_read_mask,
+            b->stencil_front_write_mask, b->stencil_back_write_mask,
+            b->stencil_front_ref, b->stencil_back_ref);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_BINDLESS_0) {
+        const auto &bl = b->bindless[0];
+        rc = nm_v2_batch_set_graphics_bindless_at(
+            batch, bl.slot, bl.pool_id, bl.pool_gen, bl.pool_kind, bl.pool_flags,
+            bl.pool_offset, bl.pool_slice_bytes,
+            bl.ref_ids, bl.ref_gens, bl.ref_kinds, bl.ref_flags,
+            bl.ref_is_write, bl.ref_count);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_BINDLESS_1) {
+        const auto &bl = b->bindless[1];
+        rc = nm_v2_batch_set_graphics_bindless_at(
+            batch, bl.slot, bl.pool_id, bl.pool_gen, bl.pool_kind, bl.pool_flags,
+            bl.pool_offset, bl.pool_slice_bytes,
+            bl.ref_ids, bl.ref_gens, bl.ref_kinds, bl.ref_flags,
+            bl.ref_is_write, bl.ref_count);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if ((b->flags & NM_V2_DRAW_BUNDLE_VS_UBO) && b->vs_ubo_id != 0) {
+        rc = nm_v2_batch_set_shader_ubo(
+            batch, 0u, b->vs_ubo_idx,
+            b->vs_ubo_id, b->vs_ubo_gen, b->vs_ubo_kind, b->vs_ubo_flags,
+            b->vs_ubo_offset, b->vs_ubo_size);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if ((b->flags & NM_V2_DRAW_BUNDLE_FS_UBO) && b->fs_ubo_id != 0) {
+        rc = nm_v2_batch_set_shader_ubo(
+            batch, 4u, b->fs_ubo_idx,
+            b->fs_ubo_id, b->fs_ubo_gen, b->fs_ubo_kind, b->fs_ubo_flags,
+            b->fs_ubo_offset, b->fs_ubo_size);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->extra_ubos && b->extra_ubo_count > 0) {
+        for (uint32_t i = 0; i < b->extra_ubo_count; ++i) {
+            const auto &u = b->extra_ubos[i];
+            if (u.patch_id == 0u && u.buf_id != 0) {
+                rc = nm_v2_batch_set_shader_ubo(
+                    batch, u.stage, u.ubo_idx,
+                    u.buf_id, u.buf_gen, u.buf_kind, u.buf_flags,
+                    u.offset, u.size_bytes);
+                if (rc != NM_V2_OK) return rc;
+            }
+        }
+    }
+    if ((b->flags & NM_V2_DRAW_BUNDLE_VS_CONSTS) && b->vs_consts_data && b->vs_consts_byte_len > 0) {
+        rc = nm_v2_batch_set_graphics_constants(
+            batch, 0u, b->vs_consts_dst_off_vec4s, b->vs_consts_data, b->vs_consts_byte_len);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if ((b->flags & NM_V2_DRAW_BUNDLE_FS_CONSTS) && b->fs_consts_data && b->fs_consts_byte_len > 0) {
+        rc = nm_v2_batch_set_graphics_constants(
+            batch, 4u, b->fs_consts_dst_off_vec4s, b->fs_consts_data, b->fs_consts_byte_len);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS) {
+        rc = nm_v2_batch_set_vertex_buffers_ex(
+            batch, b->vertex_bindings, b->vertex_binding_sizes, b->vertex_binding_count,
+            b->vertex_attrs, b->vertex_attr_count);
+        if (rc != NM_V2_OK) return rc;
+    }
+    if (b->flags & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) {
+        rc = nm_v2_batch_draw_primitives(
+            batch, b->draw_prim_type, b->draw_vertex_start, b->draw_count,
+            b->draw_instance_count, b->draw_base_instance);
+        if (rc != NM_V2_OK) return rc;
+    } else if (b->flags & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) {
+        rc = nm_v2_batch_draw_indexed_primitives_ex(
+            batch, b->draw_prim_type,
+            b->draw_idx_id, b->draw_idx_gen, b->draw_idx_kind, b->draw_idx_flags,
+            b->draw_idx_offset, b->draw_index_type, b->draw_count,
+            b->draw_instance_count, b->draw_vertex_offset, b->draw_base_instance,
+            b->draw_prim_restart_flags, b->draw_prim_restart_index);
+        if (rc != NM_V2_OK) return rc;
+    }
+    return NM_V2_OK;
 }
 
 int32_t nm_v2_batch_commit_with_seeds(NmV2Device *dev, NmV2CommandBatch *batch,
