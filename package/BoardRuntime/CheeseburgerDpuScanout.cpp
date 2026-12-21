@@ -183,6 +183,20 @@ unsigned gPersLastSlot = 0;
 IOLock *gPersLock = nullptr;
 bool gPersActive = false;
 
+struct PersSlotCache {
+ bool valid;
+ IOMemoryDescriptor *mem;
+ uint64_t mapBytes;
+ uint64_t paFirst;
+ uint64_t paMid;
+ uint64_t paLast;
+ uint64_t lastUse;
+};
+PersSlotCache gPersCache[kPersSlots];
+uint64_t gPersUseSeq = 0;
+uint64_t gPersCacheHits = 0;
+uint64_t gPersCacheMisses = 0;
+
 void persClean(const void *start, size_t length) {
  const uintptr_t base = reinterpret_cast<uintptr_t>(start) & ~uintptr_t(63);
  const uintptr_t end = reinterpret_cast<uintptr_t>(start) + length;
@@ -409,6 +423,11 @@ extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t gopPa, uint32_t 
  return 0;
 }
 
+extern "C" void cheeseburger_dpu_smmu_cache_stats(uint64_t *hits, uint64_t *misses) {
+ if (hits) *hits = gPersCacheHits;
+ if (misses) *misses = gPersCacheMisses;
+}
+
 extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
     IOMemoryDescriptor *memory, uint64_t activeBytes, uint32_t *outSlot) {
  if (!gPersActive || !gPersTables || !gPersLock || !memory ||
@@ -423,8 +442,44 @@ extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
  const unsigned slotEntries = kPersSlotTables * 512;
  if (pageCount > slotEntries) return 0;
 
+ // Sample first, middle, and last page PA to guard against recycled descriptor pointers.
+ IOByteCount sLen = 0;
+ const uint64_t paFirst = memory->getPhysicalSegment(0, &sLen, kIOMemoryMapperNone);
+ const uint64_t midOff = (mapBytes >> 1) & ~4095ull;
+ const uint64_t paMid = memory->getPhysicalSegment(midOff, &sLen, kIOMemoryMapperNone);
+ const uint64_t lastOff = mapBytes >= 4096ull ? (mapBytes - 4096ull) : 0;
+ const uint64_t paLast = memory->getPhysicalSegment(lastOff, &sLen, kIOMemoryMapperNone);
+ if (!paFirst || !paMid || !paLast || (paFirst & 4095) || (paMid & 4095) || (paLast & 4095)) {
+  return 0;
+ }
+
  IOLockLock(gPersLock);
- const unsigned slot = gPersNextSlot;
+ for (unsigned s = 0; s < kPersSlots; ++s) {
+  PersSlotCache &c = gPersCache[s];
+  if (c.valid && c.mem == memory && c.mapBytes == mapBytes &&
+      c.paFirst == paFirst && c.paMid == paMid && c.paLast == paLast) {
+   c.lastUse = ++gPersUseSeq;
+   gPersLastSlot = s;
+   ++gPersCacheHits;
+   IOLockUnlock(gPersLock);
+   if (outSlot) *outSlot = s;
+   return kPersWindow + s * kPersSlotBytes;
+  }
+ }
+
+ // Cache miss: pick an unused slot or the least-recently-used slot.
+ unsigned slot = 0;
+ bool foundFree = false;
+ for (unsigned s = 0; s < kPersSlots; ++s) {
+  if (!gPersCache[s].valid) { slot = s; foundFree = true; break; }
+ }
+ if (!foundFree) {
+  uint64_t oldest = UINT64_MAX;
+  for (unsigned s = 0; s < kPersSlots; ++s) {
+   if (gPersCache[s].lastUse < oldest) { oldest = gPersCache[s].lastUse; slot = s; }
+  }
+ }
+
  uint64_t *l3 = gPersTables + 1024 + size_t(slot) * slotEntries;
  const uint64_t attrs = (1ULL << 10) | (1ULL << 6) | 3ULL;
  const uint64_t paLimit = 1ULL << gPersOas;
@@ -450,10 +505,12 @@ extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(
  persClean(l3, kPersSlotTables * 4096);
 
  const bool synced = persTlbFlush(gPersCb);
- if (!synced) { IOLockUnlock(gPersLock); return 0; }
+ if (!synced) { gPersCache[slot].valid = false; IOLockUnlock(gPersLock); return 0; }
 
+ gPersCache[slot] = {true, memory, mapBytes, paFirst, paMid, paLast, ++gPersUseSeq};
  gPersLastSlot = slot;
  gPersNextSlot = (slot + 1) % kPersSlots;
+ ++gPersCacheMisses;
  IOLockUnlock(gPersLock);
  if (outSlot) *outSlot = slot;
  return kPersWindow + slot * kPersSlotBytes;

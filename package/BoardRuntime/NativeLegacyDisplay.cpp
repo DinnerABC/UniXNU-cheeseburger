@@ -46,6 +46,7 @@ extern "C" int cheeseburger_dpu_smmu_enable_persistent(uint64_t,uint32_t);
 extern "C" bool cheeseburger_dpu_smmu_is_persistent(void);
 extern "C" void cheeseburger_dpu_smmu_disable_persistent(void);
 extern "C" void cheeseburger_dpu_smmu_diag(uint32_t *out);
+extern "C" void cheeseburger_dpu_smmu_cache_stats(uint64_t *hits,uint64_t *misses);
 extern "C" uint32_t cheeseburger_dpu_smmu_map_surface(IOMemoryDescriptor *,uint64_t,uint32_t *);
 extern volatile uint32_t native_adreno_dpu[16];
 extern "C" volatile uint64_t native_adreno_service_stats[20] __attribute__((weak_import));
@@ -152,6 +153,10 @@ static bool present(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,ui
  if(!prepare(gop))return false;
  const uint64_t active=stride*(uint64_t)height;
  if(active>(uint64_t)memory->getLength()||stride>0xffffu)return false;
+ static uint64_t cntFreq=0;
+ if(!cntFreq){__asm__ volatile("mrs %0, cntfrq_el0":"=r"(cntFreq));if(!cntFreq)cntFreq=19200000ull;}
+ uint64_t t0=0,t1=0,t2=0,t3=0;
+ __asm__ volatile("mrs %0, cntpct_el0":"=r"(t0));
  IOByteCount len=0;IOPhysicalAddress pa=memory->getPhysicalSegment(0,&len,kIOMemoryMapperNone);
  uint32_t addr=0;
  bool viaSmmu=false;
@@ -165,17 +170,48 @@ static bool present(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,ui
  }else{
   return false;
  }
- // Clean CPU dcache before MDP5 DMA fetch so software-rendered surfaces are visible in DRAM.
- if(IOMemoryMap *m=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache)){
-  if(m->getVirtualAddress()){
-   const unsigned flushLen=(unsigned)(active<m->getLength()?active:m->getLength());
-   flush_dcache((vm_offset_t)m->getVirtualAddress(),flushLen,FALSE);
-   __asm__ volatile("dsb sy" ::: "memory");
+ __asm__ volatile("mrs %0, cntpct_el0":"=r"(t1));
+ static uint32_t flipSeq=0;
+ const uint32_t fno=++flipSeq;
+ const uint64_t gpuSubs=(&native_adreno_service_stats[0])?native_adreno_service_stats[6]:0;
+ // GPU frames already maintain DRAM coherency through GICACHE; only flush CPU-rendered early frames.
+ const bool needFlush=!(viaSmmu && gpuSubs>0);
+ const bool samplePx=(fno==8 || fno==24 || fno==48 || fno==96);
+ if(needFlush || samplePx){
+  if(IOMemoryMap *m=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache)){
+   if(m->getVirtualAddress()){
+    if(samplePx){
+     const uint32_t *px=reinterpret_cast<const uint32_t*>(m->getVirtualAddress());
+     const uint64_t rowW=stride/4;
+     const uint32_t p0=px[0];
+     const uint32_t pu=px[(height/4)*rowW+(width/2)];
+     const uint32_t pm=px[(height/2)*rowW+(width/2)];
+     const uint32_t pl=px[(height*3/4)*rowW+(width/2)];
+     IOLog("CB DISP px f=%u p0=%08x pu=%08x pm=%08x pl=%08x sub=%llu\n",fno,p0,pu,pm,pl,(unsigned long long)gpuSubs);
+    }
+    if(needFlush){
+     const unsigned flushLen=(unsigned)(active<m->getLength()?active:m->getLength());
+     flush_dcache((vm_offset_t)m->getVirtualAddress(),flushLen,FALSE);
+     __asm__ volatile("dsb sy" ::: "memory");
+    }
+   }
+   m->release();
   }
-  m->release();
  }
+ __asm__ volatile("mrs %0, cntpct_el0":"=r"(t2));
  if(!viaSmmu&&addr==lastAddr)return true;
  if(!commit(addr,(uint32_t)stride))return false;
+ __asm__ volatile("mrs %0, cntpct_el0":"=r"(t3));
+ if(fno<=4 || (fno%32)==0){
+  uint64_t hits=0,misses=0;
+  cheeseburger_dpu_smmu_cache_stats(&hits,&misses);
+  const uint64_t mapUs=((t1-t0)*1000000ull)/cntFreq;
+  const uint64_t flushUs=((t2-t1)*1000000ull)/cntFreq;
+  const uint64_t comUs=((t3-t2)*1000000ull)/cntFreq;
+  IOLog("CB DISP flip perf n=%u map=%llu flush=%llu commit=%llu hit=%llu miss=%llu sub=%llu\n",
+      fno,(unsigned long long)mapUs,(unsigned long long)flushUs,(unsigned long long)comUs,
+      (unsigned long long)hits,(unsigned long long)misses,(unsigned long long)gpuSubs);
+ }
  lastAddr=addr;return true;
 }
 }
