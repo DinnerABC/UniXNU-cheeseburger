@@ -584,10 +584,19 @@ struct RecordedComputePipeline {
     uint32_t pvtmemTotal = 0;
 };
 
+struct BoundComputeResource {
+    uint64_t tokenId = 0;
+    uint64_t offset = 0;
+    uint32_t slot = 0;
+    uint16_t kind = 0;
+    bool isWrite = false;
+};
+
 struct RecordedComputeDispatch {
     uint32_t gx = 0, gy = 0, gz = 0;
     uint32_t lx = 0, ly = 0, lz = 0;
     bool hasSsbo = false;
+    std::vector<BoundComputeResource> bound;
     std::vector<uint8_t> pushConsts;
 };
 
@@ -2382,6 +2391,10 @@ static void emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
         }
     }
     if (!shaderVa || !cd.gx || !cd.gy || !cd.gz || !cd.lx || !cd.ly || !cd.lz) return;
+    /* Do not execute compute shaders that reference SSBO/texture descriptors
+     * until SB4_CS_SSBO/SB4_CS_TEX descriptor tables are bound, avoiding SMMU
+     * faults or GPU hangs on unbound 0x0 addresses. */
+    if (!cd.bound.empty()) return;
 
     const enum a3xx_threadsize thrsz = cp.threadsizeMode ? FOUR_QUADS : TWO_QUADS;
     const uint32_t instrlen = (cp.instrlen > 32u) ? 0u : cp.instrlen;
@@ -3620,17 +3633,25 @@ int32_t nm_v2_batch_dispatch_compute_ex(NmV2CommandBatch *batch, uint32_t gx, ui
                                         uint32_t bound_count,
                                         const uint8_t *push_consts,
                                         uint32_t push_const_bytes) {
-    (void)bound_token_gens; (void)bound_token_kinds; (void)bound_offsets; (void)bound_slots;
+    (void)bound_token_gens;
     if (!batch) return NM_V2_ERR_INVALID_ARG;
     RecordedComputeDispatch cd{};
     cd.gx = gx; cd.gy = gy; cd.gz = gz;
     cd.lx = lx; cd.ly = ly; cd.lz = lz;
-    if (bound_token_ids && bound_is_write) {
+    if (bound_count > 0 && bound_token_ids) {
+        cd.bound.reserve(bound_count);
         for (uint32_t i = 0; i < bound_count; ++i) {
-            if (bound_is_write[i] && bound_token_ids[i]) {
-                batch->writtenTokens.insert(bound_token_ids[i]);
+            BoundComputeResource br{};
+            br.tokenId = bound_token_ids[i];
+            br.offset = bound_offsets ? bound_offsets[i] : 0ULL;
+            br.slot = bound_slots ? bound_slots[i] : i;
+            br.kind = bound_token_kinds ? bound_token_kinds[i] : 0u;
+            br.isWrite = bound_is_write && bound_is_write[i];
+            if (br.isWrite && br.tokenId) {
+                batch->writtenTokens.insert(br.tokenId);
                 cd.hasSsbo = true;
             }
+            if (br.tokenId) cd.bound.push_back(br);
         }
     }
     if (push_consts && push_const_bytes > 0) {
