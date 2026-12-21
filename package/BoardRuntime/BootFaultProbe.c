@@ -68,6 +68,22 @@ void boot_progress_exit_fault(int pid,unsigned signal,char *out,unsigned long ca
    if(pair[0]<=frame || pair[0]-frame>1048576)break;
    frame=pair[0];
   }
+  if((signal==10 || signal==11) && f.far) {
+   vm_map_t map=current_map();
+   vm_map_offset_t qaddr=(vm_map_offset_t)(f.far&~0xfffull);
+   vm_map_size_t qsize=0;natural_t qdepth=0;
+   vm_region_submap_info_data_64_t qi={0};
+   mach_msg_type_number_t qcount=VM_REGION_SUBMAP_INFO_V2_COUNT_64;
+   int qrc=vm_map_region_recurse_64(map,&qaddr,&qsize,&qdepth,(vm_region_submap_info_64_t)&qi,&qcount);
+   int p16=0;uint64_t prev[2]={0};
+   if(f.far>=16)p16=copyin((user_addr_t)(f.far-16),prev,sizeof(prev));
+   printf("\nFAULT MAP %s p%d sig%u far=%llx prev16_err=%d %llx/%llx qrc=%d r=[%llx+%llx] prot=%x/%x tag=%u ext=%u off=%llx\n",
+    f.name,f.pid,signal,f.far,p16,prev[0],prev[1],qrc,
+    (uint64_t)qaddr,(uint64_t)qsize,qi.protection,qi.max_protection,
+    qi.user_tag,qi.external_pager,(uint64_t)qi.offset);
+   printf("FAULT REGS x20=%llx x21=%llx x22=%llx x24=%llx x25=%llx x26=%llx x27=%llx\n",
+    f.x[20],f.x[21],f.x[22],f.x[24],f.x[25],f.x[26],f.x[27]);
+  }
  }
 }
 
