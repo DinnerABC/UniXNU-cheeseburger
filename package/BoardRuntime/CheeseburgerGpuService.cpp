@@ -96,11 +96,46 @@ void pmap_set_cache_attributes(ppnum_t,unsigned int);
 
 namespace {
 enum : uint32_t {OpenType=0x4147, TelemetryOpenType=0x4148, BoTokenBase=0x100, MaxBo=64, AbiInputBits=36, AbiOutputBits=36,
-    NativeAdrenoHandoffBase=0x7000, NativeAdrenoHandoffLast=0x7003, NativeAdrenoScanoutType=0x5343};
+    MaxClients=4, NativeAdrenoHandoffBase=0x7000, NativeAdrenoHandoffLast=0x7003, NativeAdrenoScanoutType=0x5343};
 IOService *gService=nullptr;
 IOLock *gGateLock=nullptr;
-CheeseburgerGpu::ClientGate gGate;
+IOLock *gMapLock=nullptr;
+bool gSlotUsed[MaxClients];
+uint64_t gSlotGen[MaxClients];
+uint64_t gNextGen=1;
 unsigned gBackboardAbiOpens=0;
+static bool acquireClientSlot(bool preferPrimary,int &outSlot,uint64_t &outGen) {
+    outSlot=-1;outGen=0;
+    if(preferPrimary&&!gSlotUsed[0]){
+        gSlotUsed[0]=true;gSlotGen[0]=gNextGen++;outSlot=0;outGen=gSlotGen[0];return true;
+    }
+    for(unsigned s=1;s<MaxClients;++s){
+        if(!gSlotUsed[s]){
+            gSlotUsed[s]=true;gSlotGen[s]=gNextGen++;outSlot=int(s);outGen=gSlotGen[s];return true;
+        }
+    }
+    if(!gSlotUsed[0]){
+        gSlotUsed[0]=true;gSlotGen[0]=gNextGen++;outSlot=0;outGen=gSlotGen[0];return true;
+    }
+    return false;
+}
+static void releaseClientSlot(int slot,uint64_t gen) {
+    if(slot>=0&&slot<int(MaxClients)&&gSlotUsed[slot]&&gSlotGen[slot]==gen){
+        gSlotUsed[slot]=false;gSlotGen[slot]=0;
+    }
+}
+static void slotWindow(int slot,uint64_t base,uint64_t total,uint64_t *outStart,uint64_t *outBytes) {
+    // Slot 0 (backboardd) gets half the aperture (96 MiB in 192 MiB total);
+    // Slots 1..3 split the upper half equally (32 MiB each), strictly non-overlapping.
+    const uint64_t primaryBytes=(total/2)&~0x1fffffull;
+    const uint64_t subBytes=((total-primaryBytes)/(MaxClients-1))&~0x1fffffull;
+    if(slot<=0){
+        *outStart=base;*outBytes=primaryBytes;
+    }else{
+        *outStart=base+primaryBytes+uint64_t(slot-1)*subBytes;
+        *outBytes=subBytes;
+    }
+}
 // A BO whose SMMU leaf could not be torn down is retained with its pages. Its
 // IOVA must never be handed to a later connection: the CP may still hold that
 // translation. The gate alone is not enough, because it is released when the
@@ -312,9 +347,16 @@ class AGXDeviceUserClient : public IOUserClient {
     bool ownsClient_=false;
     bool abi_=false;
     bool telemetry_=false;
+    int clientSlot_=-1;
     uint64_t generation_=0;
     uint64_t allocBytes_=0;
     task_t task_=TASK_NULL;
+    bool clientWindow(uint64_t *start,uint64_t *bytes) const {
+        uint64_t base=0,total=0;
+        if(cheeseburger_gpu_engine_window(&base,&total)||!total)return false;
+        slotWindow(clientSlot_,base,total,start,bytes);
+        return *bytes!=0;
+    }
     static IOReturn action(OSObject *,void *,IOExternalMethodArguments *);
     IOReturn run(uint32_t,const void *,size_t,void *,size_t);
     IOReturn query(NativeAdrenoAbiParams &);
@@ -333,7 +375,7 @@ class AGXDeviceUserClient : public IOUserClient {
     bool freeBo(Bo &);
     IOReturn maintainImports(bool,uint32_t=0);
 public:
-    void setGeneration(uint64_t generation) { generation_=generation; ownsClient_=true; }
+    void setGeneration(int slot,uint64_t generation) { clientSlot_=slot; generation_=generation; ownsClient_=true; }
     void setAbi(bool abi) { abi_=abi; }
     void setTelemetry(bool telemetry) { telemetry_=telemetry; }
     bool initWithTask(task_t,void *,UInt32,OSDictionary *) override;
@@ -362,10 +404,12 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *,task_t,void *,UInt3
 static void open_trail(const char *what,unsigned stage,UInt32 type,bool abi) {
     static unsigned seen[9][2];
     unsigned slot=stage<9?stage:8, kind=abi?1:0;
-    if(seen[slot][kind]++>=3)return;
-    IOLog("CB GPU open: %s stage=%u type=%x abi=%d name=%s ready=%d gate=%d\n",
+    if(seen[slot][kind]++>=8)return;
+    unsigned used=0;
+    for(unsigned s=0;s<MaxClients;++s)if(gSlotUsed[s])used|=(1u<<s);
+    IOLog("CB GPU open: %s stage=%u type=%x abi=%d name=%s ready=%d slots=%x\n",
         what,stage,(unsigned)type,(int)abi,native_adreno_client_name,
-        (int)native_adreno_service_ready,(int)gGate.open);
+        (int)native_adreno_service_ready,used);
 }
 
 
@@ -412,12 +456,9 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
     // is created but every ABI method and memory view is refused.
     bool abi=(type==OpenType);
     bool telemetry=(type==TelemetryOpenType);
+    int clientSlot=-1;
     uint64_t generation=0;
     if(abi) {
-        // One ABI client at a time: the ring, the SMMU mappings and the CPU
-        // views are shared, so a second connection could overwrite an IOVA or
-        // race a submit with a teardown. Fail closed instead. The generation
-        // makes a late close of an older client harmless to a newer one.
         if(!gGateLock){native_adreno_service_stats[19]=native_adreno_service_stats[19]+1;return kIOReturnNotReady;}
         unsigned bbLimit=2;
         PE_parse_boot_argn("cheeseburger-gpu-bb-limit",&bbLimit,sizeof bbLimit);
@@ -425,13 +466,11 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
         IOLockLock(gGateLock);
         bool bbTripped=isBackboard&&bbLimit&&gBackboardAbiOpens>=bbLimit;
         bool retained=gRetainedCount!=0||gQuarantineCount!=0;
-        bool acquired=(bbTripped||retained)?false:gGate.acquire(generation);
+        bool acquired=(bbTripped||retained)?false:acquireClientSlot(isBackboard,clientSlot,generation);
         if(acquired&&isBackboard)gBackboardAbiOpens++;
         unsigned bbCount=gBackboardAbiOpens;
         IOLockUnlock(gGateLock);
         if(bbTripped){
-            // Preserve CPU compositor fallback: if backboardd already crashed
-            // and respawned past the limit, refuse Metal so desktop still boots.
             static unsigned logged=0;
             if(logged++<4)IOLog("CB GPU open: bb-fallback opens=%u limit=%u\n",bbCount,bbLimit);
             native_adreno_open_stage=9;
@@ -439,8 +478,6 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
             return kIOReturnBusy;
         }
         if(retained){
-            // An earlier teardown kept a leaf entry alive; a new client could
-            // map the same IOVA and replace a translation still in use.
             open_trail("refuse",8,type,true);
             native_adreno_open_stage=8;
             native_adreno_service_stats[19]=native_adreno_service_stats[19]+1;
@@ -457,10 +494,10 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
     if(!client){
         open_trail("refuse",3,type,abi);
         native_adreno_open_stage=3;
-        if(abi){IOLockLock(gGateLock);gGate.release(generation);IOLockUnlock(gGateLock);}
+        if(abi){IOLockLock(gGateLock);releaseClientSlot(clientSlot,generation);IOLockUnlock(gGateLock);}
         return kIOReturnNoMemory;
     }
-    if(abi) client->setGeneration(generation);
+    if(abi) client->setGeneration(clientSlot,generation);
     client->setAbi(abi);
     client->setTelemetry(telemetry);
     if(!client->initWithTask(owningTask,securityID,type,properties)) {
@@ -480,7 +517,7 @@ extern "C" IOReturn cheeseburger_gpu_open_client(IOService *provider,task_t owni
         return kIOReturnSuccess;
     }
     client->release();
-    if(abi){IOLockLock(gGateLock);gGate.release(generation);IOLockUnlock(gGateLock);}
+    if(abi){IOLockLock(gGateLock);releaseClientSlot(clientSlot,generation);IOLockUnlock(gGateLock);}
     native_adreno_service_stats[19]=native_adreno_service_stats[19]+1;
     return kIOReturnNoResources;
 }
@@ -626,7 +663,7 @@ bool AGXDeviceUserClient::freeBo(Bo &bo) {
 }
 void AGXDeviceUserClient::free() {
     if(ownsClient_){
-        if(gGateLock){IOLockLock(gGateLock);gGate.release(generation_);IOLockUnlock(gGateLock);}
+        if(gGateLock){IOLockLock(gGateLock);releaseClientSlot(clientSlot_,generation_);IOLockUnlock(gGateLock);}
         ownsClient_=false;
     }
     if(task_){task_deallocate(task_);task_=TASK_NULL;}
@@ -651,7 +688,7 @@ IOReturn AGXDeviceUserClient::clientClose() {
     if(lock_)IOLockUnlock(lock_);
     if(live_){live_=false;native_adreno_service_stats[1]=native_adreno_service_stats[1]+1;}
     if(ownsClient_){
-        if(gGateLock){IOLockLock(gGateLock);gGate.release(generation_);IOLockUnlock(gGateLock);}
+        if(gGateLock){IOLockLock(gGateLock);releaseClientSlot(clientSlot_,generation_);IOLockUnlock(gGateLock);}
         ownsClient_=false;
     }
     terminate();
@@ -711,13 +748,13 @@ IOReturn AGXDeviceUserClient::query(NativeAdrenoAbiParams &p) {
     p.flags=NativeAdrenoDeviceClientIova;
     p.max_bo_bytes=0; // filled by the caller's window below
     uint64_t start=0,bytes=0;
-    if(cheeseburger_gpu_engine_window(&start,&bytes)==0)
+    if(clientWindow(&start,&bytes))
         p.max_bo_bytes=bytes<MaxBufferBytes540?bytes:MaxBufferBytes540;
     return kIOReturnSuccess;
 }
 IOReturn AGXDeviceUserClient::deviceInfo(NativeAdrenoAbiDeviceInfo &d) {
     uint64_t start=0,bytes=0;
-    if(cheeseburger_gpu_engine_window(&start,&bytes))return kIOReturnNotReady;
+    if(!clientWindow(&start,&bytes))return kIOReturnNotReady;
     memset(&d,0,sizeof d);
     // Adreno 540 (MSM8998): 1 MiB GMEM, UBWC 2.0 (no SM8550 UBWC 4.0 bank swizzle),
     // highest_bank_bit=14, 4-channel macrotile. Userland keeps linear fallback
@@ -735,7 +772,7 @@ IOReturn AGXDeviceUserClient::deviceInfo(NativeAdrenoAbiDeviceInfo &d) {
 }
 IOReturn AGXDeviceUserClient::boAlloc(const NativeAdrenoAbiBoAlloc &a,NativeAdrenoAbiBoAllocReply &r) {
     uint64_t start=0,window=0;
-    if(cheeseburger_gpu_engine_window(&start,&window)||!window)return kIOReturnNotReady;
+    if(!clientWindow(&start,&window)||!window)return kIOReturnNotReady;
     // contiguous is a hint: a physically contiguous allocation also satisfies
     // a non-contiguous request, which is what Turnip's Darwin backend asks for.
     if(!a.bytes||(a.bytes&4095)||a.bytes>window||a.bytes>MaxBufferBytes540||
@@ -789,7 +826,7 @@ IOReturn AGXDeviceUserClient::boAlloc(const NativeAdrenoAbiBoAlloc &a,NativeAdre
 }
 IOReturn AGXDeviceUserClient::boMap(const NativeAdrenoAbiBoMap &m,NativeAdrenoAbiBoMapReply &r) {
     uint64_t start=0,window=0;
-    if(cheeseburger_gpu_engine_window(&start,&window))return kIOReturnNotReady;
+    if(!clientWindow(&start,&window))return kIOReturnNotReady;
     Bo *bo=find(m.handle);
     // An imported BO has no owned buffer; its pinned descriptor is the storage
     // and every physical run is mapped at its offset below.
@@ -814,6 +851,8 @@ IOReturn AGXDeviceUserClient::boMap(const NativeAdrenoAbiBoMap &m,NativeAdrenoAb
     // the first run.
     bo->spanCount=0;
     unsigned runs=0;
+    if(!gMapLock)return kIOReturnNotReady;
+    IOLockLock(gMapLock);
     {
         IOByteCount off=0;
         while(off<bo->bytes&&runs<sizeof(gClientRuns)/sizeof(gClientRuns[0])){
@@ -826,15 +865,15 @@ IOReturn AGXDeviceUserClient::boMap(const NativeAdrenoAbiBoMap &m,NativeAdrenoAb
             off+=uint64_t(pages)*4096;
         }
         if(off<bo->bytes){
+            IOLockUnlock(gMapLock);
             native_adreno_service_stats[9]=native_adreno_service_stats[9]+1;
             return kIOReturnNoMemory;
         }
     }
-    // One batch (the helper chunks internally) maps every scattered run in a
-    // few transactions instead of one live update per page.
     const int rc=runs?cheeseburger_gpu_smmu_map_batch(gClientRuns,runs):0;
     if(rc){
         if(runs)cheeseburger_gpu_smmu_unmap_batch(gClientRuns,runs);
+        IOLockUnlock(gMapLock);
         retainIova(m.iova,bo->bytes);
         native_adreno_service_stats[9]=native_adreno_service_stats[9]+1;
         return kIOReturnNoMemory;
@@ -870,6 +909,7 @@ IOReturn AGXDeviceUserClient::boMap(const NativeAdrenoAbiBoMap &m,NativeAdrenoAb
             bo->physRunCount=w;
         }
     }
+    IOLockUnlock(gMapLock);
     bo->iova=m.iova;bo->permissions=m.permissions;bo->mapped=true;
     r.iova=m.iova;
     native_adreno_service_stats[4]=native_adreno_service_stats[4]+1;
@@ -1509,6 +1549,7 @@ extern "C" int cheeseburger_gpu_service_publish(void) {
         if(moderr)return -6;
     }
     if(!gGateLock){gGateLock=IOLockAlloc();if(!gGateLock)return -4;}
+    if(!gMapLock){gMapLock=IOLockAlloc();if(!gMapLock)return -4;}
     if(!gRetireLock){gRetireLock=IOLockAlloc();if(!gRetireLock)return -4;}
     uint64_t start=0,bytes=0;
     if(cheeseburger_gpu_engine_window(&start,&bytes))return -1;

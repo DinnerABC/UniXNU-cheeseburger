@@ -2140,5 +2140,5 @@ extern "C" int cheeseburger_gpu_mapping_end(int token,int success){
 // inside the preallocated cap.
 extern "C" int cheeseburger_gpu_engine_window(uint64_t *start,uint64_t *bytes){
  if(!start||!bytes||!gEngine||!gRing)return -1;
- *start=0x4000000ULL;*bytes=0x8000000ULL;return 0;
+ *start=0x4000000ULL;*bytes=0xc000000ULL;return 0;
 }
