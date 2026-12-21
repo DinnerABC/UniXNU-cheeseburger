@@ -40,6 +40,7 @@ int cheeseburger_gpu_smmu_map_batch(const CheeseburgerGpu::MapRange *,unsigned);
 int cheeseburger_gpu_smmu_unmap_batch(const CheeseburgerGpu::MapRange *,unsigned);
 int cheeseburger_gpu_smmu4k_active(void);
 int cheeseburger_gpu_smmu4k_faulted(void);
+int cheeseburger_gpu_smmu4k_fault_regs(uint32_t *fsr,uint64_t *far,uint32_t *fsynr0,uint32_t *gfsr);
 int cheeseburger_gpu_service_publish(void);
 int cheeseburger_gpu_clear540_test(void);
 int cheeseburger_gpu_engine_submit(const uint64_t *,const uint32_t *,unsigned,uint32_t *,
@@ -2058,8 +2059,13 @@ extern "C" int cheeseburger_gpu_engine_submit(const uint64_t *vas,const uint32_t
   native_adreno_submit_prefence_valid=0;
   native_adreno_submit_fence_raw=rec.fence;
   static unsigned logged;
-  if(logged++<4)IOLog("CB GPU engine: submit rc=%d stage=%u seq=%u rptr=%x wptr=%x fenced=%u fr=%x ring=%u\n",
-    rc,rec.stage,s,rec.rptr,rec.wptr,(unsigned)rec.fenced,rec.fence,rec.words);
+  if(logged++<4){
+   uint32_t sFsr=0,sSyn=0,sGfsr=0;uint64_t sFar=0;
+   int frc=cheeseburger_gpu_smmu4k_fault_regs(&sFsr,&sFar,&sSyn,&sGfsr);
+   IOLog("CB GPU engine: submit rc=%d stage=%u seq=%u rptr=%x wptr=%x fenced=%u fr=%x ring=%u smmu=%d/%x/%llx/%x/%x\n",
+     rc,rec.stage,s,rec.rptr,rec.wptr,(unsigned)rec.fenced,rec.fence,rec.words,
+     frc,sFsr,(unsigned long long)sFar,sSyn,sGfsr);
+  }
  }
  IOLockUnlock(gSubmitLock);
  return rc;

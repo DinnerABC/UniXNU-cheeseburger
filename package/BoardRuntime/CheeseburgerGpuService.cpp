@@ -1220,7 +1220,26 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &s,NativeAdreno
         if(!rc)gJobs[slot].fence=seq;
         IOLockUnlock(gRetireLock);
     }
-    if(rc){native_adreno_service_stats[9]=native_adreno_service_stats[9]+1;return kIOReturnIOError;}
+    if(rc){
+        static unsigned hangLogged=0;
+        if(hangLogged++<4){
+            IOLog("CB GPU hang: slot=%d rc=%d n=%u va0=%llx dw0=%u ibW=%u\n",
+                clientSlot_,rc,s.buffer_count,(unsigned long long)(s.buffer_count?vas[0]:0),
+                s.buffer_count?dwords[0]:0,ibWords);
+            if(ibView&&ibWords){
+                const unsigned h=ibWords<8?ibWords:8;
+                uint32_t hd[8]={0},tl[8]={0};
+                for(unsigned i=0;i<h;++i)hd[i]=ibView[i];
+                const unsigned ts=ibWords>8?ibWords-8:0;
+                for(unsigned i=0;i<h;++i)tl[i]=ibView[ts+i];
+                IOLog("CB GPU hang head: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    hd[0],hd[1],hd[2],hd[3],hd[4],hd[5],hd[6],hd[7]);
+                IOLog("CB GPU hang tail@%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    ts,tl[0],tl[1],tl[2],tl[3],tl[4],tl[5],tl[6],tl[7]);
+            }
+        }
+        native_adreno_service_stats[9]=native_adreno_service_stats[9]+1;return kIOReturnIOError;
+    }
     for(unsigned i=0;i<MaxBo;++i)
         if(bos_[i].imported&&bos_[i].cache.pending)bos_[i].cache.fence=seq;
     r.fence=seq;

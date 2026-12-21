@@ -261,6 +261,19 @@ extern "C" int cheeseburger_gpu_smmu4k_setup(void){
 
 extern "C" int cheeseburger_gpu_smmu4k_active(void){return gActive?1:0;}
 extern "C" int cheeseburger_gpu_smmu4k_faulted(void){return __atomic_load_n(&gFaulted,__ATOMIC_ACQUIRE)!=0;}
+extern "C" int cheeseburger_gpu_smmu4k_fault_regs(uint32_t *fsr,uint64_t *far,uint32_t *fsynr0,uint32_t *gfsr){
+ if(!gW.v)return -1;
+ uint32_t cb=0x8000u;
+ if(gCtx){
+  const ArmSmmu4KProgramResult *p=gCtx->programResult();
+  if(p&&p->context_offset)cb=uint32_t(p->context_offset);
+ }
+ if(fsr)*fsr=srd(cb+0x58u);
+ if(far)*far=uint64_t(srd(cb+0x60u))|(uint64_t(srd(cb+0x64u))<<32);
+ if(fsynr0)*fsynr0=srd(cb+0x68u);
+ if(gfsr)*gfsr=srd(0x48u);
+ return 0;
+}
 // The TTBR0 the kit programmed, for the CP-side table update packet.
 extern "C" int cheeseburger_gpu_smmu4k_ttbr(uint64_t *ttbr){
  if(!gActive||!ttbr||!gCtx)return -1;
