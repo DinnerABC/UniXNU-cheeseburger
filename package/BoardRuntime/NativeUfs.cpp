@@ -491,7 +491,10 @@ class NativeUfsBlock : public IOBlockStorageDevice {
   uint64_t absolute = 0;      // byte offset of the window on LUN 0
   uint64_t bytes = 0;
   char label[32] = {};
+  static constexpr unsigned kBounceSlots = 8;
   uint8_t *bounce = nullptr;
+  uint8_t *bouncePool[kBounceSlots] = {};
+  uint32_t bounceBusy = 0;
   IOLock *windowLock = nullptr;
   bool online = false;
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
@@ -581,6 +584,10 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
   bounce = static_cast<uint8_t *> (IOMalloc (kDataMax));
   if (!bounce) {
     return false;
+  }
+  bouncePool[0] = bounce;
+  for (unsigned i = 1; i < kBounceSlots; ++i) {
+    bouncePool[i] = static_cast<uint8_t *> (IOMalloc (kDataMax));
   }
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
   // Reads are served only after each 4096-byte integrity block verifies against the owner-signed
@@ -766,14 +773,31 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
   if (!online) {
     return kIOReturnNotReady;
   }
+  // Acquire an exclusive bounce slot so DMA, SHA-256 verify, and copy overlap across CPUs.
+  unsigned slot = 0;
+  IOLockLock (windowLock);
+  for (;;) {
+    bool found = false;
+    for (unsigned i = 0; i < kBounceSlots; ++i) {
+      if (bouncePool[i] && !(bounceBusy & (1u << i))) {
+        bounceBusy |= (1u << i);
+        slot = i;
+        found = true;
+        break;
+      }
+    }
+    if (found) break;
+    IOLockSleep (windowLock, &bounceBusy, THREAD_UNINT);
+  }
+  IOLockUnlock (windowLock);
+  uint8_t *myBounce = bouncePool[slot];
   struct Operations {
-    IOLock *mutex;
     IOMemoryDescriptor *buffer;
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
     const vr_view *view;
 #endif
-    void lock () { IOLockLock (mutex); }
-    void unlock () { IOLockUnlock (mutex); }
+    void lock () {}
+    void unlock () {}
     IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
       uint64_t t0 = timerTicks ();
       IOReturn r = hostRead4k (0, lba, blocks, out);
@@ -805,14 +829,18 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
       if (copied == length) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
       return copied;
     }
-  } operations = { windowLock, buffer
+  } operations = { buffer
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
     , &verified
 #endif
   };
   uint64_t totalT0 = timerTicks ();
-  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
+  UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, myBounce);
   __atomic_fetch_add (&native_ufs_total_ticks, timerTicks () - totalT0, __ATOMIC_RELAXED);
+  IOLockLock (windowLock);
+  bounceBusy &= ~(1u << slot);
+  IOLockWakeup (windowLock, &bounceBusy, false);
+  IOLockUnlock (windowLock);
   IOReturn result = outcome.status;
   uint64_t done = outcome.done;
   if (result != kIOReturnSuccess) {
@@ -832,10 +860,13 @@ void NativeUfsBlock::free ()
     verifiedStorage = 0;
   }
 #endif
-  if (bounce) {
-    IOFree (bounce, kDataMax);
-    bounce = nullptr;
+  for (unsigned i = 0; i < kBounceSlots; ++i) {
+    if (bouncePool[i]) {
+      IOFree (bouncePool[i], kDataMax);
+      bouncePool[i] = nullptr;
+    }
   }
+  bounce = nullptr;
   if (windowLock) {
     IOLockFree (windowLock);
     windowLock = nullptr;
