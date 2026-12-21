@@ -2,19 +2,14 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index 1111111..2222222 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4513,10 +4513,12 @@ is_io_service_open_extended(
- 			}
- #if CONFIG_MACF
- 			else if (0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
--				IOLog("IOUC %s failed MACF in process %s\n",
--				    client->getMetaClass()->getClassName(), creatorNameCStr);
--				res = kIOReturnNotPermitted;
-+				if (0 != strcmp(client->getMetaClass()->getClassName(), "AGXDeviceUserClient")) {
-+					IOLog("IOUC %s failed MACF in process %s\n",
-+					    client->getMetaClass()->getClassName(), creatorNameCStr);
-+					res = kIOReturnNotPermitted;
-+				}
- 			}
- #endif
- 
- 			if ((kIOReturnSuccess == res)
+@@ -4340,6 +4340,10 @@ native_sandbox_grant(IOService * service)
+ 	if (!list) {
+ 		return false;
+ 	}
++	/* "*": every process that opens the service (the GPU: every Metal client runs the driver's plugin). */
++	if (list->isEqualTo("*")) {
++		return true;
++	}
+ 	proc_selfname(name, sizeof(name));
+ 	for (const char * at = list->getCStringNoCopy(); *at;) {
+ 		size_t length = 0;
