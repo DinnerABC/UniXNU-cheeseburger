@@ -408,7 +408,7 @@ IOReturn NativeUfs::readRaw4k(UInt8 lun,UInt64 lba,UInt32 count,void *out){
  if(!poisoned){
   UInt8 *q=slotUcdPtr(slot);
   bzero(q,kPrdtOffset);
-  q[0]=1;q[1]=0x40;q[2]=0;q[3]=static_cast<UInt8>(slot+1);put32(q+12,bytes);memcpy(q+16,cdb,16);
+  q[0]=1;q[1]=0x40;q[2]=0;q[3]=1;put32(q+12,bytes);memcpy(q+16,cdb,16);
   __atomic_fetch_add(prds?&native_ufs_direct_reads:&native_ufs_staged_reads,1,__ATOMIC_RELAXED);
   ok=submitSlot(slot,2,bytes,prds?prd:nullptr,prds,prds?out:nullptr);
   if(ok){
