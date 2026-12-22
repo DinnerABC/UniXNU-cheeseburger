@@ -2387,11 +2387,27 @@ static void emitGraphicsConstA540(Pm4Writer &w, const RecordedGraphicsConst &gc,
     const enum a4xx_state_block sb = (gc.stage == 0u) ? SB4_VS_SHADER : SB4_FS_SHADER;
     if (gc.boId && gc.numVec4s > 0 && dev) {
         auto it = dev->resources.find(gc.boId);
-        if (it != dev->resources.end() && it->second.gpuMapped && it->second.info.gpu_va &&
-            gc.boOffset < it->second.info.size_bytes) {
+        if (it != dev->resources.end() && gc.boOffset < it->second.info.size_bytes) {
             const uint64_t availVec4s = (it->second.info.size_bytes - gc.boOffset) / 16ULL;
             const uint32_t numUnits = static_cast<uint32_t>(std::min<uint64_t>(gc.numVec4s, availVec4s));
-            if (numUnits > 0) {
+            if (numUnits > 0 && it->second.info.cpu_ptr) {
+                // Adreno 540: emit inline SS4_DIRECT matching R85 working path (avoids SS4_INDIRECT cache/alignment hazards).
+                const uint32_t alignedDwords = numUnits * 4u;
+                const auto *src = reinterpret_cast<const uint32_t *>(
+                    static_cast<const uint8_t *>(it->second.info.cpu_ptr) + gc.boOffset);
+                w.pkt7(CP_LOAD_STATE4, 3 + alignedDwords);
+                w.u32(CP_LOAD_STATE4_0_DST_OFF(gc.dstOffVec4s) |
+                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                      CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+                      CP_LOAD_STATE4_0_NUM_UNIT(numUnits));
+                w.u32(CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) | CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+                w.u32(0);
+                for (uint32_t i = 0; i < alignedDwords; ++i) {
+                    w.u32(src[i]);
+                }
+                return;
+            }
+            if (numUnits > 0 && it->second.gpuMapped && it->second.info.gpu_va) {
                 const uint64_t va = it->second.info.gpu_va + gc.boOffset;
                 w.pkt7(CP_LOAD_STATE4, 3);
                 w.u32(CP_LOAD_STATE4_0_DST_OFF(gc.dstOffVec4s) |
@@ -5167,6 +5183,9 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                 const auto &d2 = diagDraws[2];
                 dev->sendTelemetry(4, "NMV2 D2V %08x %08x fc=%08x/%08x",
                                    d2.vd2[0], d2.vd2[1], d2.fc[0], d2.fc[1]);
+                dev->sendTelemetry(4, "NMV2 D2S vp=%ux%u ic=%u ac=%u u0=%u/%u bl=%u/%x",
+                                   d2.vpW, d2.vpH, d2.ic, d2.ac,
+                                   diagVsUboCount, diagFsUboCount, d2.bl, d2.wm);
                 dev->sendTelemetry(4, "NMV2 FS2A %08x %08x %08x %08x",
                                    d2.bc[0], d2.bc[1], d2.bc[2], d2.bc[3]);
                 dev->sendTelemetry(4, "NMV2 FS2B %08x %08x %08x %08x",
