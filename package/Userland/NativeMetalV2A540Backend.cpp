@@ -1831,7 +1831,7 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
            A5XX_SP_FS_CTRL_REG0_THREADSIZE(fssz) |
            A5XX_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(d.fs_half_regs) |
            A5XX_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(d.fs_full_regs) |
-           A5XX_SP_FS_CTRL_REG0_BRANCHSTACK(d.fs_branchstack) |
+           A5XX_SP_FS_CTRL_REG0_BRANCHSTACK(std::min<uint32_t>(d.fs_branchstack, 63u)) |
            cond(needPixLod, A5XX_SP_FS_CTRL_REG0_PIXLODENABLE));
 
     w.reg1(REG_A5XX_HLSQ_UPDATE_CNTL, 0x020fffffu);
@@ -2691,6 +2691,14 @@ static bool emitComputeDispatchA540(Pm4Writer &w, NmV2Device *dev,
     w.u32(cd.gx);
     w.u32(cd.gy);
     w.u32(cd.gz);
+
+    static uint32_t sCsDiagCount = 0;
+    if (sCsDiagCount < 4u) {
+        sCsDiagCount++;
+        dev->sendTelemetry(4, "NMV2 CS g=%ux%ux%u l=%ux%ux%u il=%u cl=%u ss=%d tx=%d",
+                           cd.gx, cd.gy, cd.gz, cd.lx, cd.ly, cd.lz,
+                           instrlen, constlen, maxSsbo + 1, needsCsTex ? 1 : 0);
+    }
 
     w.waitForIdle();
     w.reg1(REG_A5XX_HLSQ_CS_CONFIG, 0u);
@@ -4546,7 +4554,7 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
     RecordedComputePipeline curCompute{};
     static const bool sA540ComputeEnabled = []() {
         const char *e = std::getenv("NM_A540_COMPUTE");
-        return !e || e[0] != '0';
+        return e && e[0] == '1';
     }();
     if (!dev->hwLost && dev->conn && dev->ibBo.cpuPtr &&
         (batch->drawOps > 0 || (sA540ComputeEnabled && batch->computeOps > 0))) {
