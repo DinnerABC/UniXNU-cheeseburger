@@ -656,6 +656,7 @@ struct RecordedShaderUbo {
     uint64_t bufId = 0;
     uint64_t offset = 0;
     uint64_t sizeBytes = 0;
+    uint32_t patchId = 0;
 };
 
 struct RecordedBindless {
@@ -4683,6 +4684,24 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
                     for (size_t ci = 0; ci < gc.dwords.size() && (baseDw + ci) < 8u; ++ci) {
                         curFsConst8[baseDw + ci] = gc.dwords[ci];
                     }
+                } else if (gc.stage != 0u && gc.boId != 0 && gc.numVec4s > 0 && dev->draw3dSubmitCount == 0) {
+                    auto fcit = dev->resources.find(gc.boId);
+                    if (fcit != dev->resources.end() && fcit->second.info.cpu_ptr &&
+                        gc.boOffset + 8ULL <= fcit->second.info.size_bytes) {
+                        const auto *fp = reinterpret_cast<const uint32_t *>(
+                            static_cast<const uint8_t *>(fcit->second.info.cpu_ptr) + gc.boOffset);
+                        const size_t baseDw = static_cast<size_t>(gc.dstOffVec4s) * 4u;
+                        const size_t availDw = static_cast<size_t>(
+                            std::min<uint64_t>((fcit->second.info.size_bytes - gc.boOffset) / 4ULL,
+                                               static_cast<uint64_t>(gc.numVec4s) * 4ULL));
+                        for (size_t ci = 0; ci < availDw && (baseDw + ci) < 8u; ++ci) {
+                            curFsConst8[baseDw + ci] = fp[ci];
+                        }
+                        if (!diagHasFirstFsConst0 && availDw > 0) {
+                            diagFirstFsConst0 = fp[0];
+                            diagHasFirstFsConst0 = true;
+                        }
+                    }
                 }
                 emitGraphicsConstA540(w, gc, dev);
                 diagConstUploads++;
@@ -5572,12 +5591,15 @@ int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBu
     if (b->extra_ubos && b->extra_ubo_count > 0) {
         for (uint32_t i = 0; i < b->extra_ubo_count; ++i) {
             const auto &u = b->extra_ubos[i];
-            if (u.patch_id == 0u && u.buf_id != 0) {
+            if (u.patch_id != 0u || u.buf_id != 0) {
                 rc = nm_v2_batch_set_shader_ubo(
                     batch, u.stage, u.ubo_idx,
                     u.buf_id, u.buf_gen, u.buf_kind, u.buf_flags,
                     u.offset, u.size_bytes);
                 if (rc != NM_V2_OK) return rc;
+                if (u.patch_id != 0u && !batch->shaderUbos.empty()) {
+                    batch->shaderUbos.back().patchId = u.patch_id;
+                }
             }
         }
     }
@@ -5773,8 +5795,34 @@ uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch) {
 
 int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch,
                                       const NmV2ShaderUboPatch *patches, uint32_t patch_count) {
-    (void)patches; (void)patch_count;
-    return batch ? NM_V2_OK : NM_V2_ERR_INVALID_ARG;
+    if (!batch) return NM_V2_ERR_INVALID_ARG;
+    if (!patches || patch_count == 0u || batch->shaderUbos.empty()) return NM_V2_OK;
+    std::unordered_map<uint32_t, const NmV2ShaderUboPatch *> pmap;
+    pmap.reserve(patch_count);
+    for (uint32_t i = 0; i < patch_count; ++i) {
+        if (patches[i].patch_id != 0u) {
+            pmap[patches[i].patch_id] = &patches[i];
+        }
+    }
+    uint32_t hits = 0u;
+    for (auto &ubo : batch->shaderUbos) {
+        if (ubo.patchId == 0u) continue;
+        auto it = pmap.find(ubo.patchId);
+        if (it != pmap.end()) {
+            const auto *p = it->second;
+            ubo.bufId = p->buf_id;
+            ubo.offset = p->offset;
+            ubo.sizeBytes = p->size_bytes;
+            ubo.patchId = 0u;
+            hits++;
+        }
+    }
+    static uint32_t sPatchLogged = 0u;
+    if (hits > 0u && sPatchLogged < 2u && batch->dev) {
+        sPatchLogged++;
+        batch->dev->sendTelemetry(4, "NMV2 PATCH n=%u hit=%u", patch_count, hits);
+    }
+    return NM_V2_OK;
 }
 
 int32_t nm_v2_batch_set_color_store_action(NmV2CommandBatch *batch, uint32_t color_index,
