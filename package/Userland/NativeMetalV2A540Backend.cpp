@@ -1588,6 +1588,17 @@ static bool emitSysmemPassPrepA540(Pm4Writer &w, const NmV2RenderPassDesc &pass,
     return true;
 }
 
+static inline uint32_t decodeVsUboPtrsOff(const RecordedPipeline &pipe) {
+    if (!pipe.hasExt2) return 0xffffffffu;
+    const uint32_t v = pipe.ext2.reserved1 & 0xffffu;
+    return v ? (v - 1u) : 0xffffffffu;
+}
+static inline uint32_t decodeFsUboPtrsOff(const RecordedPipeline &pipe) {
+    if (!pipe.hasExt2) return 0xffffffffu;
+    const uint32_t v = (pipe.ext2.reserved1 >> 16) & 0xffffu;
+    return v ? (v - 1u) : 0xffffffffu;
+}
+
 static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
                              const NmV2RenderPassDesc &pass, NmV2Device *dev,
                              uint32_t &outVsConstOff, uint32_t &outFsConstOff) {
@@ -1603,8 +1614,8 @@ static bool emitPipelineA540(Pm4Writer &w, const RecordedPipeline &pipe,
 
     // Stage instruction/constant partitioning (fd5_program.c: setup_stages, units of 4 * vec4).
     // Ensure constlen covers the non-bindless UBO pointer table only when allocated (uboOff != 0xffffffff).
-    const uint32_t vsUboOff = pipe.hasExt2 ? pipe.ext2.reserved0 : 0xffffffffu;
-    const uint32_t fsUboOff = pipe.hasExt2 ? pipe.ext2.reserved1 : 0xffffffffu;
+    const uint32_t vsUboOff = decodeVsUboPtrsOff(pipe);
+    const uint32_t fsUboOff = decodeFsUboPtrsOff(pipe);
     const uint32_t vsMinVec4 = (vsUboOff != 0xffffffffu)
                                    ? std::max<uint32_t>(d.vs_constlen_vec4s, vsUboOff + 16u)
                                    : d.vs_constlen_vec4s;
@@ -4635,8 +4646,8 @@ int32_t nm_v2_batch_commit(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t *o
             }
             pendingUbos.clear();
 
-            const uint32_t vsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved0 : 0xffffffffu;
-            const uint32_t fsUboPtrsOff = curPipeline.hasExt2 ? curPipeline.ext2.reserved1 : 0xffffffffu;
+            const uint32_t vsUboPtrsOff = decodeVsUboPtrsOff(curPipeline);
+            const uint32_t fsUboPtrsOff = decodeFsUboPtrsOff(curPipeline);
             const bool needVs = bindlessDirty[0] || extraUboDirty[0] || (pipeChanged && curBindless[0].poolId != 0);
             const bool needFs = bindlessDirty[1] || extraUboDirty[1] ||
                                 (pipeChanged && (curBindless[1].poolId != 0 || curBindless[0].poolId != 0));
